@@ -26,7 +26,7 @@ public struct ModelMetadata: Equatable {
     }
 }
 
-public struct TokenLogit: Equatable {
+public struct TokenLogit: Equatable, Sendable {
     public var tokenID: TokenID
     public var logit: Float
 
@@ -34,6 +34,79 @@ public struct TokenLogit: Equatable {
         self.tokenID = tokenID
         self.logit = logit
     }
+}
+
+/// Describes the smallest raw-logit set a caller needs from a runtime.
+public enum RuntimeLogitSelection: Equatable, Sendable {
+    case rawTop(count: Int)
+    case explicitTokenIDs([TokenID])
+    case fullVocabulary
+}
+
+public struct RuntimeLogitRequest: Equatable, Sendable {
+    public var selection: RuntimeLogitSelection
+
+    public init(selection: RuntimeLogitSelection) {
+        self.selection = selection
+    }
+}
+
+/// Raw logits selected by a backend before host materialization. The global argmax is kept
+/// separate because it may be excluded from the policy candidate set (for example EOS during
+/// required-prefix healing).
+public struct RuntimeLogitSlice: Equatable, Sendable {
+    public var globalArgmaxTokenID: TokenID?
+    public var candidateLogits: [TokenLogit]
+    public var representedCompleteCandidateSet: Bool
+
+    public init(
+        globalArgmaxTokenID: TokenID?,
+        candidateLogits: [TokenLogit],
+        representedCompleteCandidateSet: Bool
+    ) {
+        self.globalArgmaxTokenID = globalArgmaxTokenID
+        self.candidateLogits = candidateLogits
+        self.representedCompleteCandidateSet = representedCompleteCandidateSet
+    }
+}
+
+/// Backend-neutral work counters for benchmark rows. Optional fields let runtimes expose only
+/// the counters they can measure without making the benchmark package depend on a backend.
+public struct RuntimeWorkMetrics: Codable, Equatable, Sendable {
+    public var forwardCalls: Int?
+    public var anchorTokenPositions: Int?
+    public var branchTokenPositions: Int?
+    public var cacheDeepCopies: Int?
+    public var materializedLogitValues: Int?
+    public var materializedLogitBytes: Int?
+    public var frontierHitCount: Int?
+    public var fallbackCount: Int?
+
+    public init(
+        forwardCalls: Int? = nil,
+        anchorTokenPositions: Int? = nil,
+        branchTokenPositions: Int? = nil,
+        cacheDeepCopies: Int? = nil,
+        materializedLogitValues: Int? = nil,
+        materializedLogitBytes: Int? = nil,
+        frontierHitCount: Int? = nil,
+        fallbackCount: Int? = nil
+    ) {
+        self.forwardCalls = forwardCalls
+        self.anchorTokenPositions = anchorTokenPositions
+        self.branchTokenPositions = branchTokenPositions
+        self.cacheDeepCopies = cacheDeepCopies
+        self.materializedLogitValues = materializedLogitValues
+        self.materializedLogitBytes = materializedLogitBytes
+        self.frontierHitCount = frontierHitCount
+        self.fallbackCount = fallbackCount
+    }
+}
+
+/// Optional observability seam for runtimes used by KeyTypeBench and diagnostics.
+public protocol RuntimeMetricsProviding {
+    func runtimeWorkMetrics() async -> RuntimeWorkMetrics
+    func resetRuntimeWorkMetrics() async
 }
 
 public protocol ModelTokenizing {
@@ -80,6 +153,17 @@ public protocol LocalModelRuntime {
     /// `llama_decode` (one GPU round-trip instead of one per branch — the dominant per-completion
     /// cost; see ADR-043). Each branch is seeded with its own copy of the resident anchor state.
     func anchoredLogitsBatch(anchor: [TokenID], suffixes: [[TokenID]]) async throws -> [[TokenLogit]]
+}
+
+/// Optional backend seam for selecting raw logits before synchronizing a complete vocabulary row
+/// to Swift. Implementations must fall back to `LocalModelRuntime` semantics when they cannot
+/// prove the requested candidate set is exact.
+public protocol SelectiveLogitRuntime: LocalModelRuntime {
+    func selectLogitsBatch(
+        anchor: [TokenID],
+        suffixes: [[TokenID]],
+        requests: [RuntimeLogitRequest]
+    ) async throws -> [RuntimeLogitSlice]
 }
 
 public extension LocalModelRuntime {

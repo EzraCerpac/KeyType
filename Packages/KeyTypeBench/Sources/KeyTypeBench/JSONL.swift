@@ -37,6 +37,10 @@ public enum BenchmarkJSONL {
         try write(rows, to: url)
     }
 
+    public static func loadRows(from url: URL) throws -> [BenchmarkRowResult] {
+        try load(BenchmarkRowResult.self, from: url)
+    }
+
     private static func load<T: Decodable>(_ type: T.Type, from url: URL) throws -> [T] {
         let text: String
         do {

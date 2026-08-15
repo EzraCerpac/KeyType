@@ -1,6 +1,10 @@
 import XCTest
 import Foundation
+import Darwin
 import AutocompleteCore
+import MLX
+import MLXLMCommon
+import MLXNN
 import ModelRuntime
 @testable import MLXModelRuntime
 
@@ -119,6 +123,164 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertEqual(topTokenIDs(batch[1]), topTokenIDs(expected))
     }
 
+    func testIncrementalFrontierReusesOneTokenParents() async throws {
+        let runtime = try await loadLocalRuntime()
+        addTeardownBlock { await runtime.shutdown() }
+
+        let anchor = try runtime.tokenizer.tokenize("The quick brown fox")
+        let suffixTokens = try runtime.tokenizer.tokenize(" jumps over")
+        try XCTSkipUnless(suffixTokens.count >= 2, "tokenizer needs two suffix tokens")
+
+        _ = try await runtime.anchoredLogitsBatch(anchor: anchor, suffixes: [[]])
+        let first = try await runtime.anchoredLogitsBatch(
+            anchor: anchor,
+            suffixes: [[suffixTokens[0]], [suffixTokens[1]]]
+        )
+        let second = try await runtime.anchoredLogitsBatch(
+            anchor: anchor,
+            suffixes: [
+                [suffixTokens[0], suffixTokens[1]],
+                [suffixTokens[1], suffixTokens[0]]
+            ]
+        )
+
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertGreaterThan(metrics.frontierHits, 0)
+        XCTAssertEqual(first.count, 2)
+        XCTAssertEqual(second.count, 2)
+
+        let replay = try await loadLocalRuntime()
+        addTeardownBlock { await replay.shutdown() }
+        let expected = try await replay.anchoredLogitsBatch(
+            anchor: anchor,
+            suffixes: [
+                [suffixTokens[0], suffixTokens[1]],
+                [suffixTokens[1], suffixTokens[0]]
+            ]
+        )
+        XCTAssertEqual(topTokenIDs(second[0]), topTokenIDs(expected[0]))
+        XCTAssertEqual(topTokenIDs(second[1]), topTokenIDs(expected[1]))
+    }
+
+    func testSelectiveLogitsUseExactIDsAndBatchFrontier() async throws {
+        let runtime = try await loadLocalRuntime()
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+
+        let anchor = try runtime.tokenizer.tokenize("The quick brown fox")
+        let suffixTokens = try runtime.tokenizer.tokenize(" jumps over")
+        try XCTSkipUnless(suffixTokens.count >= 2, "tokenizer needs two suffix tokens")
+        let firstLevel = [[suffixTokens[0]], [suffixTokens[1]]]
+        let requests = firstLevel.map { _ in
+            RuntimeLogitRequest(selection: .rawTop(count: 8))
+        }
+
+        _ = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+        let selected = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: firstLevel,
+            requests: requests
+        )
+        XCTAssertEqual(selected.count, firstLevel.count)
+        XCTAssertTrue(selected.allSatisfy {
+            $0.candidateLogits.count == 8 || $0.candidateLogits.count == runtime.metadata.vocabularySize
+        })
+        XCTAssertTrue(selected.allSatisfy {
+            $0.representedCompleteCandidateSet == ($0.candidateLogits.count == runtime.metadata.vocabularySize)
+        })
+
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertTrue(metrics.batchedFrontierHits > 0 || metrics.batchedFrontierFallbacks > 0)
+        XCTAssertGreaterThanOrEqual(metrics.fullVocabularyMaterializations, 1)
+        XCTAssertLessThanOrEqual(metrics.materializedLogitValues, runtime.metadata.vocabularySize * 2 + 16)
+
+        let explicitIDs = Array(selected[0].candidateLogits.prefix(3).map(\.tokenID))
+        let explicit = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[suffixTokens[0], suffixTokens[0]]],
+            requests: [RuntimeLogitRequest(selection: .explicitTokenIDs(explicitIDs))]
+        )
+        XCTAssertEqual(explicit[0].candidateLogits.map(\.tokenID), explicitIDs)
+        XCTAssertTrue(explicit[0].representedCompleteCandidateSet)
+    }
+
+    func testDeviceBatchingUsesOneForwardPerFrontierDepthForKVOnlyModel() async throws {
+        let runtime = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .batched,
+                logitMaterialization: .full
+            )
+        )
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+        let anchor = [TokenID(1)]
+
+        _ = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+        let first = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[2], [3]],
+            requests: [
+                RuntimeLogitRequest(selection: .fullVocabulary),
+                RuntimeLogitRequest(selection: .fullVocabulary)
+            ]
+        )
+        let second = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[2, 4], [3, 5]],
+            requests: [
+                RuntimeLogitRequest(selection: .fullVocabulary),
+                RuntimeLogitRequest(selection: .fullVocabulary)
+            ]
+        )
+
+        let reference = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .reference,
+                logitMaterialization: .full
+            )
+        )
+        addTeardownBlock { await reference.shutdown() }
+        let referenceSelective: any SelectiveLogitRuntime = reference
+        _ = try await referenceSelective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+        let expectedFirst = try await referenceSelective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[2], [3]],
+            requests: [
+                RuntimeLogitRequest(selection: .fullVocabulary),
+                RuntimeLogitRequest(selection: .fullVocabulary)
+            ]
+        )
+        let expectedSecond = try await referenceSelective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[2, 4], [3, 5]],
+            requests: [
+                RuntimeLogitRequest(selection: .fullVocabulary),
+                RuntimeLogitRequest(selection: .fullVocabulary)
+            ]
+        )
+
+        XCTAssertEqual(first, expectedFirst)
+        XCTAssertEqual(second, expectedSecond)
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.batchedFrontierHits, 2)
+        XCTAssertEqual(metrics.batchedRows, 4)
+        XCTAssertEqual(metrics.forwardCalls, 3)
+        XCTAssertEqual(metrics.decodedTokenPositions, 5)
+        XCTAssertEqual(metrics.batchedFrontierFallbacks, 0)
+    }
+
     func testShutdownMakesRuntimeInert() async throws {
         let runtime = try await loadLocalRuntime()
         await runtime.shutdown()
@@ -146,25 +308,131 @@ final class MLXModelRuntimeTests: XCTestCase {
         addTeardownBlock { await runtime.shutdown() }
 
         let anchor = try runtime.tokenizer.tokenize("The quick brown fox")
-        let suffix = try runtime.tokenizer.tokenize(" jumps")
-        _ = try await runtime.anchoredLogits(anchor: anchor, suffix: suffix)
+        let suffixes = try [" jumps", " runs", " walks", " moves", " waits", " speaks", " writes", " works"]
+            .map { try runtime.tokenizer.tokenize($0) }
+        let firstVisibleStart = DispatchTime.now().uptimeNanoseconds
+        _ = try await runtime.anchoredLogits(anchor: anchor, suffix: suffixes[0])
+        let firstVisibleMillis = elapsedMillis(since: firstVisibleStart)
 
         var samples: [Double] = []
         samples.reserveCapacity(200)
+        var rng = DeterministicBenchmarkRNG(seed: 0x4D4C585F323030)
         for _ in 0..<200 {
+            let suffix = suffixes[rng.nextIndex(upperBound: suffixes.count)]
             let start = DispatchTime.now().uptimeNanoseconds
             _ = try await runtime.anchoredLogits(anchor: anchor, suffix: suffix)
             samples.append(elapsedMillis(since: start))
         }
 
         let sorted = samples.sorted()
+        let meanPromptTokens = Double(suffixes.map { anchor.count + $0.count }.reduce(0, +)) / Double(suffixes.count)
         print(
             "[mlx-benchmark] requests=200 cold_load_ms=\(format(coldLoadMillis)) "
+                + "first_visible_ms=\(format(firstVisibleMillis)) "
                 + "warm_p50_ms=\(format(percentile(sorted, 0.50))) "
                 + "warm_p90_ms=\(format(percentile(sorted, 0.90))) "
-                + "warm_p95_ms=\(format(percentile(sorted, 0.95)))"
+                + "warm_p95_ms=\(format(percentile(sorted, 0.95))) "
+                + "mean_prompt_tokens=\(format(meanPromptTokens)) forward_passes=200"
         )
         XCTAssertEqual(samples.count, 200)
+    }
+
+    func testStrategyMatrixBenchmark() async throws {
+        guard ProcessInfo.processInfo.environment["KEYTYPE_MLX_RUN_MATRIX"] == "1" else {
+            throw XCTSkip("set KEYTYPE_MLX_RUN_MATRIX=1 to run the MLX strategy matrix")
+        }
+
+        let iterations = Int(ProcessInfo.processInfo.environment["KEYTYPE_MLX_MATRIX_ITERATIONS"] ?? "30") ?? 30
+        let probe = try await loadLocalRuntime()
+        let anchor = try probe.tokenizer.tokenize("The quick brown fox")
+        let suffixTokens = try probe.tokenizer.tokenize(" jumps over")
+        await probe.shutdown()
+        try XCTSkipUnless(suffixTokens.count >= 2, "tokenizer needs two suffix tokens")
+        let suffixes = [[suffixTokens[0]], [suffixTokens[1]]]
+        let deeperSuffixes = suffixes.map { $0 + [$0[0]] }
+        let variants: [(String, MLXRuntimeOptions, Bool)] = [
+            ("Reference", MLXRuntimeOptions(frontierStrategy: .reference, logitMaterialization: .full), false),
+            ("Incremental", MLXRuntimeOptions(frontierStrategy: .incremental, logitMaterialization: .full), false),
+            ("+ selective", MLXRuntimeOptions(frontierStrategy: .incremental, logitMaterialization: .selective), false),
+            ("+ batching", MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .selective), false),
+            ("+ warm-up", MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .selective), true),
+            ("+ provisional", MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .selective), true)
+        ]
+
+        var oracleSignature: [TokenID]?
+        print("[mlx-matrix] iterations=\(iterations)")
+        print("[mlx-matrix] variant|p50_generation_ms|p95_generation_ms|first_visible_ms|forward_calls|branch_token_positions|materialized_logits|full_vocab_materializations|batch_hits|batch_fallbacks|peak_rss_mb|output_parity")
+        for (name, options, prewarm) in variants {
+            let runtime = try await MLXModelLoader.load(
+                modelDirectory: URL(fileURLWithPath: try modelDirectoryPath()),
+                family: "qwen3-v151936",
+                prewarm: prewarm,
+                options: options
+            )
+            let selective: any SelectiveLogitRuntime = runtime
+            var generationSamples: [Double] = []
+            var firstVisibleSamples: [Double] = []
+            var signature: [TokenID] = []
+            var firstSlices: [RuntimeLogitSlice] = []
+            for _ in 0..<iterations {
+                await runtime.resetKVCache()
+                await runtime.resetMetrics()
+                let generationStart = DispatchTime.now().uptimeNanoseconds
+                _ = try await selective.selectLogitsBatch(
+                    anchor: anchor,
+                    suffixes: [[]],
+                    requests: [RuntimeLogitRequest(selection: .rawTop(count: 256))]
+                )
+                let firstStart = DispatchTime.now().uptimeNanoseconds
+                let first = try await selective.selectLogitsBatch(
+                    anchor: anchor,
+                    suffixes: suffixes,
+                    requests: suffixes.map { _ in RuntimeLogitRequest(selection: .rawTop(count: 256)) }
+                )
+                firstVisibleSamples.append(elapsedMillis(since: firstStart))
+                let second = try await selective.selectLogitsBatch(
+                    anchor: anchor,
+                    suffixes: deeperSuffixes,
+                    requests: deeperSuffixes.map { _ in RuntimeLogitRequest(selection: .rawTop(count: 256)) }
+                )
+                generationSamples.append(elapsedMillis(since: generationStart))
+                if signature.isEmpty {
+                    firstSlices = first + second
+                    signature = (first + second).flatMap { slice in
+                        [slice.globalArgmaxTokenID ?? -1] + topTokenIDs(slice.candidateLogits, count: 8)
+                    }
+                }
+            }
+            let metrics = await runtime.metricsSnapshot()
+            let parity: String
+            if let oracleSignature {
+                parity = signature == oracleSignature ? "pass" : "FAIL"
+                if parity == "FAIL" {
+                    let descriptions = firstSlices.map { slice in
+                        slice.candidateLogits
+                            .sorted { $0.logit == $1.logit ? $0.tokenID < $1.tokenID : $0.logit > $1.logit }
+                            .prefix(10)
+                            .map { "\($0.tokenID):\(format(Double($0.logit)))" }
+                            .joined(separator: ",")
+                    }
+                    print("[mlx-matrix-debug] \(name) top10=\(descriptions)")
+                }
+                XCTAssertEqual(signature, oracleSignature, "output parity failed for \(name)")
+            } else {
+                oracleSignature = signature
+                parity = "oracle"
+            }
+            print(
+                "[mlx-matrix] \(name)|\(format(percentile(generationSamples.sorted(), 0.50)))|"
+                    + "\(format(percentile(generationSamples.sorted(), 0.95)))|"
+                    + "\(format(percentile(firstVisibleSamples.sorted(), 0.50)))|"
+                    + "\(metrics.forwardCalls)|\(metrics.decodedTokenPositions)|"
+                    + "\(metrics.materializedLogitValues)|\(metrics.fullVocabularyMaterializations)|"
+                    + "\(metrics.batchedFrontierHits)|\(metrics.batchedFrontierFallbacks)|"
+                    + "\(format(peakRSSMegabytes()))|\(parity)"
+            )
+            await runtime.shutdown()
+        }
     }
 
     private func loadLocalRuntime(
@@ -175,6 +443,21 @@ final class MLXModelRuntimeTests: XCTestCase {
         return try await MLXModelLoader.load(
             modelDirectory: URL(fileURLWithPath: path),
             family: "qwen3-v151936"
+        )
+    }
+
+    private func makeSyntheticRuntime(options: MLXRuntimeOptions) -> MLXLocalModelRuntime {
+        let context = ModelContext(
+            configuration: ModelConfiguration(id: "synthetic-kv-only"),
+            model: SyntheticKVOnlyLanguageModel(vocabularySize: 8),
+            processor: StandInUserInputProcessor(),
+            tokenizer: SyntheticMLXTokenizer(vocabularySize: 8)
+        )
+        return MLXLocalModelRuntime(
+            context: context,
+            contextLength: 128,
+            family: "synthetic-kv-only",
+            options: options
         )
     }
 
@@ -204,6 +487,12 @@ final class MLXModelRuntimeTests: XCTestCase {
         String(format: "%.2f", value)
     }
 
+    private func peakRSSMegabytes() -> Double {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        return Double(usage.ru_maxrss) / 1_048_576.0
+    }
+
     private func topTokenIDs(_ logits: [TokenLogit], count: Int = 5) -> [TokenID] {
         logits
             .sorted {
@@ -212,5 +501,102 @@ final class MLXModelRuntimeTests: XCTestCase {
             }
             .prefix(count)
             .map(\.tokenID)
+    }
+
+    private struct DeterministicBenchmarkRNG {
+        private var state: UInt64
+
+        init(seed: UInt64) {
+            state = seed
+        }
+
+        mutating func nextIndex(upperBound: Int) -> Int {
+            state = state &* 6_364_136_223_846_793_005 &+ 1
+            return Int(state % UInt64(upperBound))
+        }
+    }
+}
+
+private struct SyntheticMLXTokenizer: Tokenizer {
+    let vocabularySize: Int
+
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        text.utf8.map { Int($0) % vocabularySize }
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        String(decoding: tokenIds.compactMap(UInt8.init), as: UTF8.self)
+    }
+
+    func convertTokenToId(_ token: String) -> Int? { Int(token) }
+
+    func convertIdToToken(_ id: Int) -> String? {
+        id >= 0 && id < vocabularySize ? String(id) : nil
+    }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        []
+    }
+}
+
+private final class SyntheticKVOnlyLanguageModel: Module, LanguageModel {
+    let vocabularySize: Int
+
+    init(vocabularySize: Int) {
+        self.vocabularySize = vocabularySize
+        super.init()
+    }
+
+    func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] { weights }
+
+    func newCache(parameters: GenerateParameters?) -> [any KVCache] {
+        [KVCacheSimple()]
+    }
+
+    func prepare(_ input: LMInput, cache: [any KVCache], windowSize: Int?) throws -> PrepareResult {
+        let tokens = input.text.tokens
+        let batch = tokens.dim(0)
+        let sequence = tokens.dim(1)
+        let keys = MLXArray.zeros([batch, 1, sequence, 1])
+        _ = cache[0].update(keys: keys, values: keys)
+        let lastTokens = tokens[.ellipsis, -1].asArray(Int32.self)
+        return .logits(LMOutput(logits: makeLogits(lastTokens)))
+    }
+
+    func callAsFunction(
+        _ input: LMInput.Text,
+        cache: [any KVCache]?,
+        state: LMOutput.State?
+    ) -> LMOutput {
+        if let cache, !cache.isEmpty {
+            let tokens = input.tokens
+            let batch = tokens.dim(0)
+            let sequence = tokens.dim(1)
+            let keys = MLXArray.zeros([batch, 1, sequence, 1])
+            _ = cache[0].update(keys: keys, values: keys)
+            return LMOutput(logits: makeLogits(tokens[.ellipsis, -1].asArray(Int32.self)))
+        }
+        return LMOutput(logits: makeLogits(input.tokens[.ellipsis, -1].asArray(Int32.self)))
+    }
+
+    func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
+        makeLogits(inputs[.ellipsis, -1].asArray(Int32.self))
+    }
+
+    private func makeLogits(_ tokens: [Int32]) -> MLXArray {
+        let values = tokens.flatMap { token in
+            (0..<vocabularySize).map { candidate in
+                Float((Int(token) + candidate) % vocabularySize)
+            }
+        }
+        return MLXArray(values).reshaped([tokens.count, 1, vocabularySize])
     }
 }

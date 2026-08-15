@@ -135,7 +135,7 @@ ARCHIVE_PATH="$ARCHIVE_DIR/$APP_NAME.xcarchive"
 rm -rf "$ARCHIVE_PATH"
 
 echo "\n[1/7] Archiving..."
-xcodebuild archive \
+"$REPO_PATH/Scripts/xcodebuild-keytype.sh" archive \
     -project "$PROJECT" \
     -scheme "$SCHEME" \
     -configuration Release \

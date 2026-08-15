@@ -15,6 +15,7 @@ let package = Package(
         .package(path: "../ConstrainedGeneration"),
         .package(path: "../ModelManagement"),
         .package(path: "../ModelRuntime"),
+        .package(path: "../MLXModelRuntime"),
         .package(path: "../Prompting"),
         .package(path: "../TokenProfiles"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.5.0")
@@ -42,6 +43,7 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "ConstrainedGeneration", package: "ConstrainedGeneration"),
                 .product(name: "LlamaModelRuntime", package: "ModelRuntime"),
+                .product(name: "MLXModelRuntime", package: "MLXModelRuntime"),
                 .product(name: "ModelManagement", package: "ModelManagement"),
                 .product(name: "ModelRuntime", package: "ModelRuntime"),
                 .product(name: "TokenProfiles", package: "TokenProfiles")

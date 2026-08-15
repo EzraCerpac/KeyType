@@ -4,6 +4,7 @@ import ConstrainedGeneration
 import KeyTypeBench
 import Foundation
 import LlamaModelRuntime
+import MLXModelRuntime
 import ModelManagement
 import ModelRuntime
 import TokenProfiles
@@ -12,7 +13,7 @@ import TokenProfiles
 struct KeyTypeBenchCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "KeyTypeBench",
-        abstract: "Evaluate KeyType completion quality and latency against GGUF models.",
+        abstract: "Evaluate KeyType completion quality and latency against GGUF or MLX models.",
         discussion: """
             Latency numbers are meaningful only in release builds. Use:
 
@@ -20,6 +21,7 @@ struct KeyTypeBenchCommand: AsyncParsableCommand {
             """,
         subcommands: [
             Run.self,
+            Compare.self,
             Compile.self,
             Validate.self
         ],
@@ -27,14 +29,66 @@ struct KeyTypeBenchCommand: AsyncParsableCommand {
     )
 }
 
+struct Compare: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "compare",
+        abstract: "Compare two completed benchmark row files for output parity and latency deltas."
+    )
+
+    @Option(name: .long, help: "Reference rows.jsonl produced by `run`.")
+    var referenceRows: String
+
+    @Option(name: .long, help: "Candidate rows.jsonl produced by `run`.")
+    var candidateRows: String
+
+    @Option(name: .long, help: "Reference runtime descriptor, for example reference+full.")
+    var referenceVariant: String = "reference+full"
+
+    @Option(name: .long, help: "Candidate runtime descriptor, for example batched+selective.")
+    var candidateVariant: String = "batched+selective"
+
+    @Option(name: .long, help: "Output JSON report path.")
+    var output: String
+
+    func run() throws {
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        let referenceURL = URL(fileURLWithPath: referenceRows.expandingTilde(), relativeTo: cwd).standardizedFileURL
+        let candidateURL = URL(fileURLWithPath: candidateRows.expandingTilde(), relativeTo: cwd).standardizedFileURL
+        let outputURL = URL(fileURLWithPath: output.expandingTilde(), relativeTo: cwd).standardizedFileURL
+        let reference = try loadRows(at: referenceURL)
+        let candidate = try loadRows(at: candidateURL)
+        let report = BenchmarkDifferential.compare(
+            reference: reference,
+            candidate: candidate,
+            referenceVariant: referenceVariant,
+            candidateVariant: candidateVariant
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try FileManager.default.createDirectory(
+            at: outputURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try encoder.encode(report).write(to: outputURL)
+        print("Differential report: \(outputURL.path)")
+        print("Output parity: \(report.outputParityCount)/\(report.matchedCaseCount)")
+    }
+
+    private func loadRows(at url: URL) throws -> [BenchmarkRowResult] {
+        try BenchmarkJSONL.loadRows(from: url)
+    }
+}
+
 extension BenchmarkSuite: ExpressibleByArgument {}
 extension BenchmarkSplit: ExpressibleByArgument {}
 extension CompilerCaseType: ExpressibleByArgument {}
+extension MLXFrontierStrategy: @retroactive ExpressibleByArgument {}
+extension MLXLogitMaterializationStrategy: @retroactive ExpressibleByArgument {}
 
 struct Run: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "run",
-        abstract: "Run a named benchmark suite against one or more GGUF models."
+        abstract: "Run a named benchmark suite against GGUF or one MLX model."
     )
 
     @Option(name: .long, help: "Suite to run: smoke, core, edge, policy, human-calibration, latency.")
@@ -45,6 +99,18 @@ struct Run: AsyncParsableCommand {
 
     @Option(name: .customLong("model"), help: "GGUF model path. Can be passed more than once. Defaults to KeyType's default model path.")
     var modelPaths: [String] = []
+
+    @Option(name: .customLong("mlx-model-dir"), help: "Local MLX safetensor model directory. Use instead of --model.")
+    var mlxModelDirectory: String?
+
+    @Option(name: .long, help: "MLX frontier strategy: reference, incremental, or batched.")
+    var mlxFrontierStrategy: MLXFrontierStrategy = .batched
+
+    @Option(name: .long, help: "MLX logit transfer: full or selective.")
+    var mlxLogitMaterialization: MLXLogitMaterializationStrategy = .selective
+
+    @Flag(name: .long, help: "Warm MLX kernels before evaluating rows.")
+    var mlxPrewarm: Bool = false
 
     @Option(name: .long, help: "ACPF profile path for all models. If omitted, the profile is resolved from the model family.")
     var profile: String?
@@ -128,10 +194,89 @@ struct Run: AsyncParsableCommand {
             throw ValidationError("Loaded dataset files, but no rows matched suite '\(suite.rawValue)'\(splitMessage)\(tagMessage).")
         }
 
-        let models = try resolveModelURLs(cwd: cwd)
         var allRows: [BenchmarkRowResult] = []
 
-        for modelURL in models {
+        if let mlxModelDirectory {
+            guard modelPaths.isEmpty else {
+                throw ValidationError("Use --mlx-model-dir or --model, not both.")
+            }
+            let directoryURL = URL(
+                fileURLWithPath: mlxModelDirectory.expandingTilde(),
+                relativeTo: cwd
+            ).standardizedFileURL
+            let options = MLXRuntimeOptions(
+                frontierStrategy: mlxFrontierStrategy,
+                logitMaterialization: mlxLogitMaterialization
+            )
+            let runtime = try await MLXModelLoader.load(
+                modelDirectory: directoryURL,
+                family: nil,
+                prewarm: mlxPrewarm,
+                options: options
+            )
+            let family = ModelFamilyResolver.family(
+                forFilename: directoryURL.lastPathComponent,
+                vocabSize: runtime.metadata.vocabularySize
+            )
+            let profileURL = try resolveProfileURL(family: family, cwd: cwd)
+            guard FileManager.default.fileExists(atPath: profileURL.path) else {
+                await runtime.shutdown()
+                if skipMissing {
+                    print("Skipping \(directoryURL.lastPathComponent); profile missing: \(profileURL.path)")
+                    return
+                }
+                throw ValidationError("ACPF profile missing for \(directoryURL.lastPathComponent): \(profileURL.path)")
+            }
+            let acpf = try MmapAutocompleteProfile.open(
+                at: profileURL,
+                tokenizerVocabSize: runtime.metadata.vocabularySize,
+                tokenizerBytes: { try runtime.tokenizer.rawBytes(for: $0) },
+                expectedModelFamily: family
+            )
+            let catalogModel = MLXModelCatalog.model(id: directoryURL.lastPathComponent)
+            let weightsSHA = catalogModel?.requiredFiles.first(where: { $0.relativePath == "model.safetensors" })?.sha256
+            let info = BenchmarkModelInfo(
+                identifier: directoryURL.lastPathComponent,
+                filename: directoryURL.lastPathComponent,
+                path: directoryURL.path,
+                family: family,
+                quantization: "MLX",
+                backend: "MLX",
+                runtimeVariant: "\(mlxFrontierStrategy.rawValue)+\(mlxLogitMaterialization.rawValue)",
+                modelRevision: catalogModel?.immutableRevision,
+                tokenizerDigest: catalogModel?.expectedTokenizerDigest,
+                artifactSHA256: weightsSHA
+            )
+            let evaluator = ProductionCompletionEvaluator(
+                runtime: runtime,
+                profile: acpf,
+                modelInfo: info,
+                compatibilityStore: makeCompatibilityStore(for: cases),
+                decodingConfiguration: DecodingConfiguration(
+                    branchWidth: branchWidth,
+                    maxCandidates: maxCandidates,
+                    enableFillInMiddle: true,
+                    fimMaxPrefixTokens: fimMaxPrefixTokens,
+                    fimMaxSuffixTokens: fimMaxSuffixTokens,
+                    suffixRerankTokenCount: suffixRerankTokenCount,
+                    suffixRerankWeight: suffixRerankWeight
+                ),
+                defaultMaxCompletionTokens: maxCompletionTokens,
+                defaultMaxDisplayWidth: maxDisplayWidth
+            )
+            do {
+                for benchmarkCase in cases {
+                    allRows.append(try await evaluator.evaluate(benchmarkCase))
+                }
+                await evaluator.shutdown()
+            } catch {
+                await evaluator.shutdown()
+                throw error
+            }
+        } else {
+            let models = try resolveModelURLs(cwd: cwd)
+
+            for modelURL in models {
             if !ModelContainer.modelExists(at: modelURL) {
                 if skipMissing {
                     print("Skipping missing model: \(modelURL.path)")
@@ -166,7 +311,12 @@ struct Run: AsyncParsableCommand {
                 filename: modelURL.lastPathComponent,
                 path: modelURL.path,
                 family: family,
-                quantization: BenchmarkModelInfoFactory.quantization(from: modelURL.lastPathComponent)
+                quantization: BenchmarkModelInfoFactory.quantization(from: modelURL.lastPathComponent),
+                backend: "GGUF",
+                runtimeVariant: "reference+full",
+                modelRevision: nil,
+                tokenizerDigest: nil,
+                artifactSHA256: nil
             )
             let compatibilityStore = makeCompatibilityStore(for: cases)
             let decodingConfiguration = DecodingConfiguration(
@@ -196,6 +346,7 @@ struct Run: AsyncParsableCommand {
             } catch {
                 await evaluator.shutdown()
                 throw error
+            }
             }
         }
 

@@ -12,19 +12,34 @@ public struct BenchmarkModelInfo: Codable, Equatable {
     public var path: String?
     public var family: String?
     public var quantization: String?
+    public var backend: String?
+    public var runtimeVariant: String?
+    public var modelRevision: String?
+    public var tokenizerDigest: String?
+    public var artifactSHA256: String?
 
     public init(
         identifier: String,
         filename: String,
         path: String? = nil,
         family: String? = nil,
-        quantization: String? = nil
+        quantization: String? = nil,
+        backend: String? = nil,
+        runtimeVariant: String? = nil,
+        modelRevision: String? = nil,
+        tokenizerDigest: String? = nil,
+        artifactSHA256: String? = nil
     ) {
         self.identifier = identifier
         self.filename = filename
         self.path = path
         self.family = family
         self.quantization = quantization
+        self.backend = backend
+        self.runtimeVariant = runtimeVariant
+        self.modelRevision = modelRevision
+        self.tokenizerDigest = tokenizerDigest
+        self.artifactSHA256 = artifactSHA256
     }
 }
 
@@ -51,6 +66,11 @@ public struct BenchmarkRowResult: Codable, Equatable {
     public var modelPath: String?
     public var modelFamily: String?
     public var quantization: String?
+    public var backend: String?
+    public var runtimeVariant: String?
+    public var modelRevision: String?
+    public var tokenizerDigest: String?
+    public var artifactSHA256: String?
     public var promptTokenCount: Int
     public var candidateCount: Int
     public var topCandidateText: String?
@@ -64,6 +84,14 @@ public struct BenchmarkRowResult: Codable, Equatable {
     public var promptBuildMs: Double
     public var generationMs: Double
     public var totalMs: Double
+    public var modelForwardCalls: Int?
+    public var anchorTokenPositions: Int?
+    public var branchTokenPositions: Int?
+    public var cacheDeepCopies: Int?
+    public var materializedLogitValues: Int?
+    public var materializedLogitBytes: Int?
+    public var frontierHitCount: Int?
+    public var fallbackCount: Int?
 
     public init(
         schemaVersion: Int = 1,
@@ -88,7 +116,8 @@ public struct BenchmarkRowResult: Codable, Equatable {
         generationAttempted: Bool,
         promptBuildMs: Double,
         generationMs: Double,
-        totalMs: Double
+        totalMs: Double,
+        runtimeMetrics: RuntimeWorkMetrics? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.caseID = caseID
@@ -104,6 +133,11 @@ public struct BenchmarkRowResult: Codable, Equatable {
         self.modelPath = modelInfo.path
         self.modelFamily = modelInfo.family
         self.quantization = modelInfo.quantization
+        self.backend = modelInfo.backend
+        self.runtimeVariant = modelInfo.runtimeVariant
+        self.modelRevision = modelInfo.modelRevision
+        self.tokenizerDigest = modelInfo.tokenizerDigest
+        self.artifactSHA256 = modelInfo.artifactSHA256
         self.promptTokenCount = promptTokenCount
         self.candidateCount = candidateCount
         self.topCandidateText = topCandidateText
@@ -117,10 +151,19 @@ public struct BenchmarkRowResult: Codable, Equatable {
         self.promptBuildMs = promptBuildMs
         self.generationMs = generationMs
         self.totalMs = totalMs
+        self.modelForwardCalls = runtimeMetrics?.forwardCalls
+        self.anchorTokenPositions = runtimeMetrics?.anchorTokenPositions
+        self.branchTokenPositions = runtimeMetrics?.branchTokenPositions
+        self.cacheDeepCopies = runtimeMetrics?.cacheDeepCopies
+        self.materializedLogitValues = runtimeMetrics?.materializedLogitValues
+        self.materializedLogitBytes = runtimeMetrics?.materializedLogitBytes
+        self.frontierHitCount = runtimeMetrics?.frontierHitCount
+        self.fallbackCount = runtimeMetrics?.fallbackCount
     }
 }
 
 public final class ProductionCompletionEvaluator {
+    private let runtime: LocalModelRuntime
     private let engine: ConstrainedGenerationEngine
     private let filter: DefaultCandidateFilter
     private let promptBuilder: PromptBuilder
@@ -138,6 +181,7 @@ public final class ProductionCompletionEvaluator {
         defaultMaxCompletionTokens: Int = 4,
         defaultMaxDisplayWidth: Int = 80
     ) {
+        self.runtime = runtime
         self.compatibilityStore = compatibilityStore
         self.engine = ConstrainedGenerationEngine(
             runtime: runtime,
@@ -160,6 +204,9 @@ public final class ProductionCompletionEvaluator {
 
     public func evaluate(_ benchmarkCase: KeyTypeBenchCase) async throws -> BenchmarkRowResult {
         let totalStart = DispatchTime.now()
+        if let metricsRuntime = runtime as? any RuntimeMetricsProviding {
+            await metricsRuntime.resetRuntimeWorkMetrics()
+        }
         let context = benchmarkCase.context.coreContext()
 
         if let reason = policySuppressionReason(for: context) {
@@ -250,6 +297,12 @@ public final class ProductionCompletionEvaluator {
         let generationStart = DispatchTime.now()
         let candidates = try await engine.completions(for: request)
         let generationMs = elapsedMilliseconds(since: generationStart)
+        let runtimeMetrics: RuntimeWorkMetrics?
+        if let metricsRuntime = runtime as? any RuntimeMetricsProviding {
+            runtimeMetrics = await metricsRuntime.runtimeWorkMetrics()
+        } else {
+            runtimeMetrics = nil
+        }
 
         let topK = Array(candidates.prefix(5)).map(\.text)
         let top = candidates.first
@@ -295,7 +348,8 @@ public final class ProductionCompletionEvaluator {
             generationAttempted: true,
             promptBuildMs: promptBuildMs,
             generationMs: generationMs,
-            totalMs: elapsedMilliseconds(since: totalStart)
+            totalMs: elapsedMilliseconds(since: totalStart),
+            runtimeMetrics: runtimeMetrics
         )
     }
 

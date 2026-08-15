@@ -48,28 +48,17 @@ swift test --package-path Packages/ModelManagement \\
 
 ### 2026-08-15 M5 Pro release baseline
 
-Measured on a 24 GB Apple M5 Pro using 200 warm anchored requests for
-`"The quick brown fox" + " jumps"`. Both are Qwen 3.5 2B Base, but the existing GGUF reference
-is Q4_K_M (1.18 GiB) while the pinned MLX conversion is 4-bit (1.72 GB); this is runtime evidence,
-not a quality or energy comparison.
+The native MLX comparison covers all three public launch bundles against matching Qwen3.5 GGUF
+variants on a 24 GB Apple M5 Pro. It uses 200 randomized warm anchored requests and records cold
+load, first-visible, warm p50/p90/p95, prompt tokens, forward passes, and sampled test-process RSS.
+The complete table, pinned revisions, hashes, commands, and limits are in the
+[native MLX PR #45 benchmark artifact](benchmarks/native-mlx-pr45-m5-pro.md).
 
-| Metric | GGUF / llama.cpp | MLX | Change (MLX vs GGUF) |
-| --- | ---: | ---: | ---: |
-| Cold load | 478.34 ms | 1220.23 ms | 155.1% slower |
-| Warm p50 | 7.86 ms | 6.99 ms | 11.1% faster |
-| Warm p90 | 8.40 ms | 7.61 ms | 9.4% faster |
-| Warm p95 | 8.75 ms | 8.32 ms | 4.9% faster |
-
-Live preflight was run for each of the three pinned launch bundles: it checks hashes, tokenizer
-identity, FIM markers, ACPF profile, and a small inference request. The timing table is an
-anchored-logit microbenchmark, not end-to-end typing-to-overlay evidence. It does not certify
-completion quality, acceptance rate, peak memory, or energy. Do not treat the faster warm path as a
-reason to enable MTP, change the existing GGUF default, or make a blanket quality claim.
-
-Compare backends on the same machine, model family, prompt set, and completion settings. Randomize
-backend order and collect memory, energy, quality, and end-to-end overlay measurements before
-considering a default switch. The MLX runtime's current benchmark is a baseline, not an acceptance
-claim.
+The evidence is mixed: MLX is faster on the warm 2B and 4B paths, but all three MLX bundles load
+more slowly, and the 4B MLX bundle has a large first-visible regression. Energy and user-facing
+completion quality were not measured. This is an anchored-logit microbenchmark, not end-to-end
+typing-to-overlay evidence; it does not justify enabling MTP, changing the GGUF default, or making
+a blanket quality claim.
 
 ## Where the time goes
 
@@ -90,6 +79,24 @@ impact discovered so far:
    defaults to 4. `TokenSampler` pre-selects top candidates by raw logit so per-step work is bounded
    instead of vocabulary-wide. (Exception: required-prefix decoding bypasses that pre-selection —
    ADR-025.)
+
+### Native MLX optimization status
+
+The MLX runtime now keeps an optional resident suffix frontier for consecutive beam levels. It
+decodes only each newly appended token, deduplicates repeated suffixes, and falls back to the
+anchor replay path for irregular requests. `MLXRuntimeMetricsSnapshot` records forward calls,
+decoded token positions, cache copies, frontier hits/misses/fallbacks, batched-row attempts, host
+logit materialization, and cancellation checkpoints.
+
+Loader prewarming is opt-in. It initializes one small decode, clears state, resets metrics, then
+returns the runtime. This separates weight load, kernel warm-up, and ready-to-first-request timing.
+Raw selective-logit transfer is live: ordinary branches request device-side raw top-256 values and
+required-prefix branches request exact ACPF-admissible IDs. The runtime applies the K+1 boundary
+proof and falls back to the full row whenever the requested raw candidate set is ambiguous. True
+cache-row decoding is also live
+for cache layouts that pass the capability gate. Qwen 3.5's hybrid Mamba cache currently falls back
+to incremental rows because a packed call changes near-tied candidates; the benchmark records that
+fallback instead of claiming unsupported batching.
 
 ## Numerical-correctness envelope (don't chase phantom "bugs")
 

@@ -7,6 +7,7 @@
 //
 
 import CoreGraphics
+import ModelManagement
 import Testing
 @testable import KeyType
 
@@ -91,5 +92,16 @@ struct OnboardingAndKeybindTests {
         #expect(OnboardingView.Step.allCases == [
             .welcome, .permissions, .model, .privacy, .keybinds, .predictions, .done
         ])
+    }
+    @Test @MainActor func queuedMLXPreparationUpgradesSelectionIntent() {
+        let model = MLXModelCatalog.models[0]
+        var queue = ModelSetupCoordinator.MLXPreparationQueue()
+
+        #expect(queue.enqueue(.init(model: model, selectWhenReady: false)) == true)
+        #expect(queue.enqueue(.init(model: model, selectWhenReady: true)) == false)
+
+        let request = queue.removeFirst()
+        #expect(request?.model.id == model.id)
+        #expect(request?.selectWhenReady == true)
     }
 }

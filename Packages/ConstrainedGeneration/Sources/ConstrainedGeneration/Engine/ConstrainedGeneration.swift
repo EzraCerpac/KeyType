@@ -56,6 +56,13 @@ public final class ConstrainedGenerationEngine: CompletionGenerating {
     }
 
     public func completions(for request: CompletionRequest) async throws -> [CompletionCandidate] {
+        try await completions(for: request, onProvisional: nil)
+    }
+
+    public func completions(
+        for request: CompletionRequest,
+        onProvisional: (@Sendable ([CompletionCandidate]) -> Void)? = nil
+    ) async throws -> [CompletionCandidate] {
         let policy = compatibilityStore.policy(for: request.context)
         guard policy.isCompletionEnabled else { return [] }
         guard policy.allowsMidLineCompletion || request.context.afterCursor.isEmpty else { return [] }
@@ -76,27 +83,57 @@ public final class ConstrainedGenerationEngine: CompletionGenerating {
             try Task.checkCancellation()
             if live.isEmpty { break }
 
-            // Batched beam-frontier expansion (ADR-043): score every live branch in ONE runtime
-            // call. `LlamaModelRuntime` seeds each branch into its own sequence (a copy of the
-            // resident anchor — ADR-018) and advances them all in a single `llama_decode`, instead
-            // of one GPU round-trip per branch. The default protocol extension loops, so stub-backed
-            // tests behave identically. Results come back in the same order as `live`.
-            let frontierLogits = try await runtime.anchoredLogitsBatch(
-                anchor: basePrompt,
-                suffixes: live.map(\.tokenIDs)
-            )
+            // Prefer a backend's raw-logit selector. It keeps the global argmax for stop handling
+            // while transferring only the candidate IDs needed by the sampler. Older runtimes keep
+            // the exact vocabulary-wide path.
+            let frontierSlices: [RuntimeLogitSlice]
+            let usedSelectiveRuntime: Bool
+            if let selectiveRuntime = runtime as? any SelectiveLogitRuntime {
+                usedSelectiveRuntime = true
+                let requests = live.map { branch in
+                    if branch.remainingPrefix.isEmpty {
+                        return RuntimeLogitRequest(selection: .rawTop(
+                            count: max(configuration.topK * 4, 256)
+                        ))
+                    }
+                    return RuntimeLogitRequest(selection: .explicitTokenIDs(
+                        profile.tokenIDs(afterRequiredPrefix: branch.remainingPrefix)
+                    ))
+                }
+                frontierSlices = try await selectiveRuntime.selectLogitsBatch(
+                    anchor: basePrompt,
+                    suffixes: live.map(\.tokenIDs),
+                    requests: requests
+                )
+            } else {
+                usedSelectiveRuntime = false
+                let logits = try await runtime.anchoredLogitsBatch(
+                    anchor: basePrompt,
+                    suffixes: live.map(\.tokenIDs)
+                )
+                frontierSlices = logits.map { branchLogits in
+                    let argmax = branchLogits.max {
+                        $0.logit != $1.logit ? $0.logit < $1.logit : $0.tokenID > $1.tokenID
+                    }?.tokenID
+                    return RuntimeLogitSlice(
+                        globalArgmaxTokenID: argmax,
+                        candidateLogits: branchLogits,
+                        representedCompleteCandidateSet: true
+                    )
+                }
+            }
 
             var nextLive: [GenerationBranch] = []
-            for (branch, logits) in zip(live, frontierLogits) {
+            for (branch, slice) in zip(live, frontierSlices) {
                 try Task.checkCancellation()
 
-                guard !logits.isEmpty else {
+                guard !slice.candidateLogits.isEmpty else {
                     finalizeIfValid(branch, into: &finalized)
                     continue
                 }
 
                 let result = TokenSampler.rank(
-                    logits: logits,
+                    logits: slice.candidateLogits,
                     mode: request.mode,
                     profile: profile,
                     configuration: configuration,
@@ -105,12 +142,13 @@ public final class ConstrainedGenerationEngine: CompletionGenerating {
                     // admissible tokens aren't masked out and the branch can't silently collapse to
                     // `noCandidate` (ADR-025).
                     constrained: !branch.remainingPrefix.isEmpty,
+                    preselected: usedSelectiveRuntime,
                     isAdmissible: { self.tokenAllowed($0, afterRequiredPrefix: branch.remainingPrefix) }
                 )
 
                 // The model's single most likely continuation being a terminator is the
                 // signal to stop this branch and keep what we have so far.
-                if let top = result.argmaxTokenID, isHardStop(top) {
+                if let top = slice.globalArgmaxTokenID ?? result.argmaxTokenID, isHardStop(top) {
                     finalizeIfValid(branch, into: &finalized)
                     continue
                 }
@@ -172,6 +210,11 @@ public final class ConstrainedGenerationEngine: CompletionGenerating {
             }
 
             live = prune(nextLive, branchWidth: effectiveBranchWidth)
+            if let onProvisional,
+               let provisional = makeProvisionalCandidate(from: finalized + live, mode: request.mode)
+            {
+                onProvisional([provisional])
+            }
             if shouldStopEarly(finalized: finalized, live: live, request: request) {
                 break depthLoop
             }
@@ -202,6 +245,45 @@ public final class ConstrainedGenerationEngine: CompletionGenerating {
             makeCandidates(from: reranked, mode: request.mode),
             request: request
         )
+    }
+
+    private func makeProvisionalCandidate(
+        from branches: [GenerationBranch],
+        mode: CompletionMode
+    ) -> CompletionCandidate? {
+        guard !branches.isEmpty, branches.allSatisfy(\.prefixSatisfied) else { return nil }
+        let texts = branches.map(\.text)
+        guard let common = Self.commonTextPrefix(texts), !common.isEmpty else { return nil }
+        let prefix = Self.longestCompleteWordPrefix(common, branches: branches)
+        guard !prefix.isEmpty else { return nil }
+        return CompletionCandidate(text: prefix, displayWidth: prefix.count, mode: mode)
+    }
+
+    private static func commonTextPrefix(_ texts: [String]) -> String? {
+        guard let first = texts.first else { return nil }
+        var prefix = Array(first)
+        for text in texts.dropFirst() {
+            let other = Array(text)
+            let count = zip(prefix, other).prefix { $0 == $1 }.count
+            prefix.removeLast(prefix.count - count)
+            if prefix.isEmpty { return nil }
+        }
+        return String(prefix)
+    }
+
+    private static func longestCompleteWordPrefix(
+        _ common: String,
+        branches: [GenerationBranch]
+    ) -> String {
+        let chars = Array(common)
+        guard let boundary = chars.indices.reversed().first(where: {
+            chars[$0].isWhitespace || chars[$0].isPunctuation
+        }) else {
+            return branches.allSatisfy { $0.text == common && $0.isCompleteAndValid } ? common : ""
+        }
+        let prefix = String(chars.prefix(boundary + 1))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix.isEmpty ? "" : prefix
     }
 
     /// Minimum grapheme length a salvaged (truncated) middle must have to be worth showing. Mirrors

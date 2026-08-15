@@ -42,7 +42,7 @@ for arg in "$@"; do
   esac
 done
 
-KEYTYPE_SKIP_DEV_APP_INSTALL=1 xcodebuild \
+KEYTYPE_SKIP_DEV_APP_INSTALL=1 "$ROOT_DIR/Scripts/xcodebuild-keytype.sh" \
   -workspace "$ROOT_DIR/KeyType.xcworkspace" \
   -scheme KeyType \
   -configuration "$CONFIGURATION" \

@@ -1,4 +1,5 @@
 import MLXLMCommon
+import MLX
 import ModelRuntime
 
 /// A private, copyable snapshot of one MLX sequence.
@@ -9,6 +10,7 @@ struct MLXBranchCache {
     var tokens: [Int32]
     var cache: [any KVCache]
     var state: LMOutput.State?
+    var rawLogits: MLXArray?
     var logits: [TokenLogit]
 
     func copied() -> MLXBranchCache {
@@ -16,6 +18,7 @@ struct MLXBranchCache {
             tokens: tokens,
             cache: cache.map { $0.copy() },
             state: state,
+            rawLogits: rawLogits,
             logits: logits
         )
     }

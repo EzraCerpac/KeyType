@@ -23,6 +23,31 @@ Latency numbers are only meaningful in release builds:
 swift run -c release --package-path Packages/KeyTypeBench KeyTypeBench run --suite smoke
 ```
 
+Native MLX directories use the same production evaluator. Select the runtime strategy explicitly:
+
+```sh
+swift run -c release --package-path Packages/KeyTypeBench KeyTypeBench run \
+  --suite smoke \
+  --mlx-model-dir "…/Qwen3.5-0.8B-MLX-6bit" \
+  --mlx-frontier-strategy batched \
+  --mlx-logit-materialization selective \
+  --mlx-prewarm
+```
+
+After two paired runs, compare their persisted rows without loading a model again:
+
+```sh
+swift run -c release --package-path Packages/KeyTypeBench KeyTypeBench compare \
+  --reference-rows Results/reference/rows.jsonl \
+  --candidate-rows Results/candidate/rows.jsonl \
+  --reference-variant reference+full \
+  --candidate-variant batched+selective \
+  --output Results/differential.json
+```
+
+The report checks visible output and candidate parity per case, then records p50/p95 latency
+deltas. Keep both runs on the same cases, artifact, and release build.
+
 Useful commands:
 
 ```sh

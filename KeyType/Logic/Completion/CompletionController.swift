@@ -17,6 +17,7 @@ import ConstrainedGeneration
 import Foundation
 import LlamaModelRuntime
 import MLXModelProfileGeneration
+import MLXModelRuntime
 import MacContextCapture
 import ModelManagement
 import ModelRuntime
@@ -55,6 +56,7 @@ private final class CompletionLatencyTrace: @unchecked Sendable {
     private var generationBeganAt: DispatchTime?
     private var generationEndedAt: DispatchTime?
     private var presentBeganAt: DispatchTime?
+    private var didEmitFirstCandidate = false
 
     init(context: TextFieldContext, telemetry: CompletionTelemetryStore) {
         id = OSSignpostID(log: Self.signpostLog)
@@ -145,6 +147,37 @@ private final class CompletionLatencyTrace: @unchecked Sendable {
         guard canEmit else { return }
         presentBeganAt = DispatchTime.now()
         event("PresentBegin")
+    }
+
+    func eventSampling() {
+        event("Sampling")
+    }
+
+    func eventFirstCandidate() {
+        lock.lock()
+        guard !didEmitFirstCandidate, !didFinish else {
+            lock.unlock()
+            return
+        }
+        didEmitFirstCandidate = true
+        lock.unlock()
+        os_signpost(.event, log: Self.signpostLog, name: "FirstCandidate", signpostID: id)
+    }
+
+    func eventFinalCandidate(count: Int) {
+        guard canEmit else { return }
+        os_signpost(
+            .event,
+            log: Self.signpostLog,
+            name: "FinalCandidate",
+            signpostID: id,
+            "candidate_count=%d",
+            count
+        )
+    }
+
+    func eventOverlayCommit() {
+        event("OverlayCommit")
     }
 
     func finish(outcome: String) {
@@ -245,6 +278,7 @@ final class CompletionController {
     /// truncation rules.
     private var promptBuilder = KeyTypeModuleGraph.makePromptBuilder()
     private var generationTask: Task<Void, Never>?
+    private var generationSerial = 0
     private var debounceTask: Task<Void, Error>?
     private var warmupTask: Task<Void, Never>?
     private var overlayCalibrationTask: Task<Void, Never>?
@@ -286,6 +320,8 @@ final class CompletionController {
     /// generated for "…more " was inserted verbatim after the user had already typed "…more e").
     private var anchorText: String?
     private var anchorContext: TextFieldContext?
+    /// Last monotonic provisional prefix shown while the decoder is still exploring.
+    private var provisionalText: String?
     /// Reconciled, filter-approved candidate anchors from recent generations. Used to keep a
     /// lower-ranked branch alive when the user types into it, and to recover prior winning anchors
     /// after a small rollback such as deleting a typo. Bounded and string-only: no logits, KV state,
@@ -656,6 +692,8 @@ final class CompletionController {
         latencyTrace.eventDebounceScheduled(nanoseconds: debounceNanoseconds)
         generationTask?.cancel()
         debounceTask?.cancel()
+        generationSerial &+= 1
+        let generationSerial = self.generationSerial
         let debounceGate = Task {
             try await Task.sleep(nanoseconds: debounceNanoseconds)
             latencyTrace.eventDebounceElapsed()
@@ -666,7 +704,18 @@ final class CompletionController {
             do {
                 latencyTrace.eventGenerationBegin()
                 let start = DispatchTime.now()
-                let candidates = try await engine.completions(for: request)
+                let candidates = try await engine.completions(for: request) { [weak self] provisional in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generationSerial == generationSerial else { return }
+                        latencyTrace.eventSampling()
+                        self.presentProvisional(
+                            provisional,
+                            request: request,
+                            style: style,
+                            latencyTrace: latencyTrace
+                        )
+                    }
+                }
                 try Task.checkCancellation()
                 let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
                 latencyTrace.eventGenerationEnd(elapsedMs: elapsedMs, candidateCount: candidates.count)
@@ -834,6 +883,7 @@ final class CompletionController {
             finishLatencyTrace(latencyTrace, outcome: "suppressed-no-candidate")
             return
         }
+        latencyTrace?.eventFinalCandidate(count: candidates.count)
         if let reason = filter.suppressionReason(for: best, request: request) {
             telemetry.recordSuppressed(reason: String(describing: reason))
             log.debug("Suppressed: \(String(describing: reason), privacy: .public)")
@@ -867,6 +917,11 @@ final class CompletionController {
             return
         }
 
+        if let provisionalText, !anchored.hasPrefix(provisionalText) {
+            finishLatencyTrace(latencyTrace, outcome: "suppressed-provisional-retraction")
+            return
+        }
+
         if let reuseSnapshot = makePromotionCache(from: candidates, request: request),
            let eviction = reuseHistory.record(reuseSnapshot) {
             predictionLog.append(
@@ -889,10 +944,33 @@ final class CompletionController {
             shownText: anchored,
             suppressionReason: nil
         )
-        if !renderSuggestion(for: latestContext ?? request.context, style: style, clearOnFailure: false) {
-            _ = renderSuggestion(for: request.context, style: style)
+        if renderSuggestion(for: latestContext ?? request.context, style: style, clearOnFailure: false) {
+            latencyTrace?.eventOverlayCommit()
+        } else if renderSuggestion(for: request.context, style: style) {
+            latencyTrace?.eventOverlayCommit()
         }
         finishLatencyTrace(latencyTrace, outcome: CompletionLatencyTrace.shownOutcome)
+    }
+
+    private func presentProvisional(
+        _ candidates: [CompletionCandidate],
+        request: CompletionRequest,
+        style: ResolvedFieldStyle,
+        latencyTrace: CompletionLatencyTrace?
+    ) {
+        guard let candidate = candidates.first,
+              !candidate.text.isEmpty,
+              filter.suppressionReason(for: candidate, request: request) == nil,
+              provisionalText.map({ candidate.text.hasPrefix($0) && candidate.text.count > $0.count }) ?? true
+        else { return }
+        provisionalText = candidate.text
+        latencyTrace?.eventFirstCandidate()
+        anchorText = candidate.text
+        anchorContext = request.context
+        latestContext = request.context
+        if renderSuggestion(for: request.context, style: style, clearOnFailure: false) {
+            latencyTrace?.eventOverlayCommit()
+        }
     }
 
     private func appendFullPromptLog(
@@ -1420,6 +1498,7 @@ final class CompletionController {
         visibleCandidate = nil
         anchorText = nil
         anchorContext = nil
+        provisionalText = nil
         holdAnchor = false
         screenCaptureHold = nil
         developerTuningHold = false

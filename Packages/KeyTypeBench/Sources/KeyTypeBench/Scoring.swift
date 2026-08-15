@@ -125,6 +125,11 @@ public struct AggregateBenchmarkResult: Codable, Equatable {
     public var modelFilename: String
     public var modelFamily: String?
     public var quantization: String?
+    public var backend: String?
+    public var runtimeVariant: String?
+    public var modelRevision: String?
+    public var tokenizerDigest: String?
+    public var artifactSHA256: String?
     public var rowCount: Int
     public var positiveCount: Int
     public var negativeCount: Int
@@ -153,6 +158,11 @@ public struct AggregateBenchmarkResult: Codable, Equatable {
         modelFilename: String,
         modelFamily: String?,
         quantization: String?,
+        backend: String? = nil,
+        runtimeVariant: String? = nil,
+        modelRevision: String? = nil,
+        tokenizerDigest: String? = nil,
+        artifactSHA256: String? = nil,
         rowCount: Int,
         positiveCount: Int,
         negativeCount: Int,
@@ -180,6 +190,11 @@ public struct AggregateBenchmarkResult: Codable, Equatable {
         self.modelFilename = modelFilename
         self.modelFamily = modelFamily
         self.quantization = quantization
+        self.backend = backend
+        self.runtimeVariant = runtimeVariant
+        self.modelRevision = modelRevision
+        self.tokenizerDigest = tokenizerDigest
+        self.artifactSHA256 = artifactSHA256
         self.rowCount = rowCount
         self.positiveCount = positiveCount
         self.negativeCount = negativeCount
@@ -228,7 +243,7 @@ public enum BenchmarkAggregator {
         cases: [KeyTypeBenchCase],
         suite: BenchmarkSuite
     ) -> [AggregateBenchmarkResult] {
-        let grouped = Dictionary(grouping: rows) { $0.modelIdentifier }
+        let grouped = Dictionary(grouping: rows) { "\($0.modelIdentifier)|\($0.runtimeVariant ?? "")" }
         return grouped.keys.sorted().compactMap { model in
             aggregate(rows: grouped[model] ?? [], cases: cases, suite: suite)
         }
@@ -267,6 +282,11 @@ public enum BenchmarkAggregator {
             modelFilename: first.modelFilename,
             modelFamily: first.modelFamily,
             quantization: first.quantization,
+            backend: first.backend,
+            runtimeVariant: first.runtimeVariant,
+            modelRevision: first.modelRevision,
+            tokenizerDigest: first.tokenizerDigest,
+            artifactSHA256: first.artifactSHA256,
             rowCount: rows.count,
             positiveCount: positive.count,
             negativeCount: negative.count,

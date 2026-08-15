@@ -60,6 +60,25 @@ public protocol AutocompleteProfile {
     func displayWidth(for tokenID: TokenID) -> Int
     func stopBehavior(for tokenID: TokenID) -> TokenStopBehavior
     func tokenAllowed(_ tokenID: TokenID, afterRequiredPrefix prefix: [UInt8]) -> Bool
+    /// Returns vocabulary token ids whose bytes satisfy the same prefix-overlap
+    /// rule as `tokenAllowed(_:afterRequiredPrefix:)`, in ascending id order.
+    ///
+    /// The result intentionally keeps distinct ids when their bytes are equal.
+    func tokenIDs(afterRequiredPrefix prefix: [UInt8]) -> [TokenID]
+}
+
+public extension AutocompleteProfile {
+    func tokenIDs(afterRequiredPrefix prefix: [UInt8]) -> [TokenID] {
+        var result: [TokenID] = []
+        result.reserveCapacity(vocabularySize)
+        for rawID in 0..<vocabularySize {
+            let tokenID = TokenID(rawID)
+            if tokenAllowed(tokenID, afterRequiredPrefix: prefix) {
+                result.append(tokenID)
+            }
+        }
+        return result
+    }
 }
 
 public struct InMemoryAutocompleteProfile: AutocompleteProfile {

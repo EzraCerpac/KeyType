@@ -12,7 +12,9 @@ public enum MLXModelLoader {
     public static func load(
         modelDirectory: URL,
         contextLength: Int? = nil,
-        family: String? = nil
+        family: String? = nil,
+        prewarm: Bool = false,
+        options: MLXRuntimeOptions = MLXRuntimeOptions()
     ) async throws -> MLXLocalModelRuntime {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(
@@ -27,11 +29,16 @@ public enum MLXModelLoader {
             using: #huggingFaceTokenizerLoader()
         )
         let resolvedContextLength = contextLength ?? readContextLength(from: modelDirectory)
-        return MLXLocalModelRuntime(
+        let runtime = MLXLocalModelRuntime(
             context: context,
             contextLength: resolvedContextLength,
-            family: family
+            family: family,
+            options: options
         )
+        if prewarm {
+            try await runtime.warmUp()
+        }
+        return runtime
     }
 
     /// Reads common context-length keys without coupling the runtime to one model family.

@@ -35,6 +35,7 @@ enum TokenSampler {
         profile: AutocompleteProfile,
         configuration: DecodingConfiguration,
         constrained: Bool = false,
+        preselected: Bool = false,
         isAdmissible: (TokenID) -> Bool
     ) -> SamplerResult {
         guard !logits.isEmpty else { return .empty }
@@ -55,7 +56,7 @@ enum TokenSampler {
         //    admissible token out, collapse the branch, and yield zero candidates (`noCandidate`).
         //    So scan the full vocabulary here: the admissible set for a specific byte-prefix is
         //    tiny, and this path only runs while the user is actively completing a word. See ADR-025.
-        let preselectCount = constrained
+        let preselectCount = constrained || preselected
             ? logits.count
             : min(logits.count, max(configuration.topK * 4, 256))
         let candidates = preselectCount < logits.count

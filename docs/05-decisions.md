@@ -3630,3 +3630,62 @@ text. Both are now closed:
   GGUFs retain generic ACPF generation but do not receive the curated support label or preset.
   A failed download, modified bundle, or tokenizer drift cannot be selected. Sharing one profile
   family remains conditional on the exact live digest check, rather than a Qwen family name.
+
+## ADR-118 — Keep MLX frontier reuse optional and replay-safe
+
+- Date: 2026-08-15
+- Status: accepted
+- Context: Native MLX initially copied the anchor cache and decoded every complete branch suffix on
+  every beam level. The existing `anchoredLogitsBatch` contract already gives the runtime enough
+  information to recognize consecutive one-token beam levels, but MLX cache types include hybrid
+  recurrent and attention state. A failed or cancelled cache mutation must not corrupt later
+  completions.
+- Decision: Retain a resident MLX suffix frontier only for regular one-token extension levels.
+  Deduplicate identical suffixes, decode only the appended token, and preserve caller order. Any
+  changed anchor, skipped level, mixed depth, missing parent, single-branch call, cancellation,
+  or decode error invalidates the frontier and uses the existing replay-from-anchor path. Expose
+  counters for forward calls, decoded positions, cache copies, frontier decisions, materialized
+  logits, and cancellation checkpoints. Add opt-in one-token MLX/Metal warm-up at loader time;
+  reset model state and counters before publishing readiness. Do not claim device-side selective
+  logits or true cache-row batching until raw MLX logits and concrete cache capabilities have
+  independent parity tests.
+- Consequences: The optimization cannot change output semantics or make correctness depend on
+  cache reuse. Regular beam levels avoid repeated suffix replay, while irregular calls pay the
+  proven baseline cost. Benchmarks can attribute wins and fallback frequency instead of relying on
+  wall-clock totals alone.
+
+## ADR-119 — Gate MLX selective transfer and device batching by parity
+
+- Date: 2026-08-15
+- Status: accepted
+- Context: The MLX runtime now has enough information to keep raw logits on the device, enumerate
+  exact required-prefix token IDs, and expand a regular frontier as one device batch. Qwen 3.5's
+  hybrid Mamba cache, however, changes some near-tied top candidates when rows are packed, so
+  assuming that every concrete cache type is batch-safe would violate the suppression-first rule.
+- Decision: Add the `RuntimeLogitSelection`/`RuntimeLogitSlice` contract. Ordinary generation asks
+  MLX for device-side global argmax plus raw top-256 values; required-prefix healing asks for the
+  exact profile-admissible IDs, preserving duplicates, and falls back to the full vocabulary only
+  when exact selection cannot be represented. Add capability-gated true device batching for
+  ordinary KV caches. Detect hybrid Mamba caches and use the exact incremental path until the
+  upstream cache contract proves row-batch parity. Expose reference, incremental, and batched
+  runtime options to KeyTypeBench, plus warm-up and monotonic provisional presentation.
+- Consequences: Unsupported hybrid models never silently show a batch-induced wrong completion.
+  Supported cache layouts can use one forward call per frontier depth. Benchmarks report selection,
+  batching, warm-up, fallback, materialization, and output-parity evidence in one PR artifact.
+
+## ADR-120 — Make MLX optimization evidence inspectable in the benchmark rows
+
+- Date: 2026-08-16
+- Status: accepted
+- Context: Wall-clock strategy rows alone cannot show whether MLX saved decode work, avoided host
+  vocabulary transfer, or fell back because a cache layout was unsafe. The runtime already counts
+  those events, but KeyTypeBench did not persist them with the output rows.
+- Decision: Add backend, runtime variant, model revision, tokenizer digest, and weight-artifact
+  hash provenance to benchmark rows and aggregates. Add optional backend-neutral work counters for
+  forwards, decoded branch positions, cache copies, materialized logits, frontier hits, and
+  fallbacks. Add signpost regions for anchor prefill, frontier decode, and logit selection. Keep
+  counters optional so the benchmark remains usable with runtimes that do not expose native work
+  metrics.
+- Consequences: A paired report can distinguish a real optimization from a timing fluctuation and
+  can explain a selective or batching miss. Provenance is explicit for catalog MLX bundles; an
+  uncatalogued path remains marked unknown instead of receiving an invented identity.
