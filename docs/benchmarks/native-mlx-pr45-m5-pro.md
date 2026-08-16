@@ -1,119 +1,177 @@
-# PR #45 native MLX benchmark
+# Native MLX runtime: final PR benchmark evidence
 
-Date: 2026-08-16
+Date: 2026-08-18
 
-Machine: 24 GB Apple M5 Pro
+Machine: MacBook Pro (Mac17,9), Apple M5 Pro, 24 GB unified memory
 
-Build: release (`swift test -c release`)
+OS: macOS 27.0 (26A5406e)
 
-## Method
+Toolchain: Xcode 27.0 (27A5209h), Apple Swift 6.4
 
-Each backend used the same deterministic workload:
+Dependencies: `mlx-swift` 0.31.6, `mlx-swift-lm` 3.31.4
+Build: release
 
-- anchor: `The quick brown fox`
-- suffix set: ` jumps`, ` runs`, ` walks`, ` moves`, ` waits`, ` speaks`, ` writes`, ` works`
-- 200 warm anchored requests, selected with seed `0x4D4C585F323030`
-- first-visible latency: the first anchored request after the runtime finished loading
-- percentiles: nearest-rank, lower interpolation
-- prompt tokens: mean over the suffix set
-- forward passes: one per request, 200 total
+## Scope and source identity
 
-MLX used the exact pinned public bundles from the catalog:
+This artifact covers the complete public benchmark set used for the final native-MLX PR:
 
-These are `mlx-community` post-trained conversions. They are not Qwen-published MLX bundles and
-are not labeled as Base checkpoints.
+- all three pinned MLX catalog bundles and matching GGUF Base quantizations;
+- 200-request anchored-logit microbenchmarks for every backend/model pair;
+- 30-iteration strategy matrices for every MLX bundle;
+- all five committed KeyTypeBench suites for every model;
+- paired `reference+full` versus production `incremental+full` differential reports for MLX;
+- all-bundle live preflight, focused package tests, and a Release app build.
 
-| Model | Model card | Revision | `model.safetensors` SHA-256 |
+The model runs used committed parent `94ae5ed6c8f47105ec3a9d09e40258df61be26c2`
+plus working source patch SHA-256
+`be7fff423846a64df927349dbbf73f96b62185d0f3d93a9e623bac4e75effcd1`.
+The benchmark rows record the parent revision because the final changes were still in the JJ
+working commit. The artifact records the patch digest to bind the exact benchmark source. After
+the runs, only model-load lifecycle/error classification, benchmark source-labeling, tests, and
+documentation changed; MLX generation, sampling, and cache behavior did not.
+
+## Model provenance
+
+The MLX entries are pinned `mlx-community` conversions of post-trained Qwen checkpoints. They are
+not Qwen-published Base MLX bundles. They remain explicit Experimental choices and are never
+automatically recommended. GGUF Base remains the default.
+
+| Model | Repository | Revision | Weight SHA-256 |
 | --- | --- | --- | --- |
-| 0.8B MLX 6-bit | [mlx-community/Qwen3.5-0.8B-6bit](https://huggingface.co/mlx-community/Qwen3.5-0.8B-6bit) | `779b383518183ae3af13b26a5cdc829a26f7c937` | `24e8db49de3a266ff8d3a0aa7277244c44982ad9f78584923500de46b0bfb8fe` |
-| 2B MLX 4-bit | [mlx-community/Qwen3.5-2B-MLX-4bit](https://huggingface.co/mlx-community/Qwen3.5-2B-MLX-4bit) | `93760be4f1f69842a46bc13dbdc0f19e291392a3` | `713fe7e5d3c3965f7106b0d0ee17615f7869c23c8d327996df8c1196fbcf07d5` |
-| 4B MLX 4-bit | [mlx-community/Qwen3.5-4B-MLX-4bit](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit) | `32f3e8ecf65426fc3306969496342d504bfa13f3` | `5fb9acd0246866381cf8c5c354c6db1019f6498eec4ccb4f5edcc71ffeacb2db` |
+| 0.8B MLX 6-bit | `mlx-community/Qwen3.5-0.8B-6bit` | `779b383518183ae3af13b26a5cdc829a26f7c937` | `24e8db49de3a266ff8d3a0aa7277244c44982ad9f78584923500de46b0bfb8fe` |
+| 2B MLX 4-bit | `mlx-community/Qwen3.5-2B-MLX-4bit` | `93760be4f1f69842a46bc13dbdc0f19e291392a3` | `713fe7e5d3c3965f7106b0d0ee17615f7869c23c8d327996df8c1196fbcf07d5` |
+| 4B MLX 4-bit | `mlx-community/Qwen3.5-4B-MLX-4bit` | `32f3e8ecf65426fc3306969496342d504bfa13f3` | `5fb9acd0246866381cf8c5c354c6db1019f6498eec4ccb4f5edcc71ffeacb2db` |
 
-The comparison GGUF files were the matching Qwen3.5 Base variants from the
-`mradermacher` GGUF repositories: 0.8B `Q6_K`, 2B `Q4_K_M`, and 4B `Q4_K_M`.
-The benchmark accepts `KEYTYPE_LLAMA_MODEL_PATH` for the 0.8B and 4B files; the 2B comparison
-uses the existing default GGUF path.
+All three MLX manifests share pinned tokenizer files and the verified raw-byte ACPF digest
+`26b3789c732204d46b8c7e6e4b8f9f0f`. MLX exposes 248,077 entries; GGUF exposes 248,320. Their
+profiles therefore use distinct family-qualified filenames.
 
-## Results
+## Anchored-logit microbenchmark
 
-Values are milliseconds except prompt tokens, forward passes, and RSS. Delta rows are
-`MLX - GGUF` as a percentage; positive latency means slower, while negative latency means faster.
-Peak RSS is the maximum resident memory observed for the test process at 50 ms sampling intervals;
-it is not a complete unified-memory or system-energy measurement.
+Each row uses anchor `The quick brown fox`, eight deterministic suffixes, seed
+`0x4D4C585F323030`, and 200 warm requests. MLX uses the production default:
+`incremental+full`.
 
-| Model | Backend | Cold load | First visible | Warm p50 | Warm p90 | Warm p95 | Prompt tokens | Forward passes | Peak test RSS |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.8B | GGUF | 491.15 ms | 30.88 ms | 5.24 ms | 5.48 ms | 5.68 ms | 5.00 | 200 | 873.5 MB |
-| 0.8B | MLX | 1398.39 ms | 37.72 ms | 6.00 ms | 6.62 ms | 6.76 ms | 5.00 | 200 | 869.0 MB |
-| 0.8B | MLX delta | +184.7% | +22.2% | +14.5% | +20.8% | +19.0% | 0.0% | 0.0% | -0.5% |
-| 2B | GGUF | 545.03 ms | 33.36 ms | 7.58 ms | 7.79 ms | 7.88 ms | 5.00 | 200 | 1480.4 MB |
-| 2B | MLX | 1297.44 ms | 36.84 ms | 7.23 ms | 7.64 ms | 7.89 ms | 5.00 | 200 | 1283.0 MB |
-| 2B | MLX delta | +138.0% | +10.4% | -4.6% | -1.9% | +0.1% | 0.0% | 0.0% | -13.3% |
-| 4B | GGUF | 1037.58 ms | 61.91 ms | 15.63 ms | 16.25 ms | 16.53 ms | 5.00 | 200 | 2957.6 MB |
-| 4B | MLX | 1774.42 ms | 286.91 ms | 13.79 ms | 14.24 ms | 14.57 ms | 5.00 | 200 | 1397.2 MB |
-| 4B | MLX delta | +71.0% | +363.4% | -11.8% | -12.4% | -11.9% | 0.0% | 0.0% | -52.8% |
+| Model | Backend | Cold load | First request | Warm p50 | Warm p90 | Warm p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 0.8B | GGUF | 445.71 ms | 26.43 ms | 9.00 ms | 12.22 ms | 13.36 ms |
+| 0.8B | MLX | 1,338.68 ms | 124.27 ms | 8.38 ms | 10.38 ms | 15.81 ms |
+| 2B | GGUF | 600.13 ms | 41.02 ms | 14.26 ms | 15.34 ms | 15.71 ms |
+| 2B | MLX | 1,403.65 ms | 136.54 ms | 11.38 ms | 15.34 ms | 17.28 ms |
+| 4B | GGUF | 926.37 ms | 82.99 ms | 26.59 ms | 29.51 ms | 31.26 ms |
+| 4B | MLX | 1,730.35 ms | 341.53 ms | 25.02 ms | 29.25 ms | 31.49 ms |
 
-## Limits
+MLX warm p50 is 6.9%, 20.2%, and 5.9% faster for 0.8B, 2B, and 4B respectively. That narrow
+result does not generalize to the tails: MLX p95 is 18.3%, 10.0%, and 0.7% slower. Every MLX cold
+load and first request is materially slower. This microbenchmark is not typing-to-overlay latency.
 
-- Energy was not captured: `powermetrics` requires superuser access in this environment.
-- User-facing completion quality was not measured in this runtime matrix. KeyTypeBench now accepts
-  `--mlx-model-dir` plus `--mlx-frontier-strategy` and `--mlx-logit-materialization`, so a paired
-  quality run can use the same production evaluator; this artifact still makes no unsupported
-  quality claim.
-- This is an anchored-logit runtime microbenchmark, not an end-to-end typing-to-overlay test.
-- MTP is not included. GGUF remains the default backend and default model path.
+## MLX strategy matrices
 
-The MLX warm p50/p90 path is faster for the 2B and 4B pairs in this run; the 2B p95 is effectively
-flat. Every MLX bundle had slower cold load, and the 4B bundle had materially higher first-visible
-latency. Those are reported as regressions rather than hidden behind an aggregate score.
+Each release row uses 30 iterations and requires exact argmax/top-token parity with the reference.
+The workload scores one root, two one-token branches, and two two-token branches.
 
-## Strategy matrix: 0.8B MLX 6-bit
+| Model | Variant | Generation p50 | Generation p95 | First branch | Branch positions | Materialized logits | Full-vocab rows | Batch hits/fallbacks | Parity |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 0.8B | Reference | 49.96 | 54.15 | 18.38 | 10 | 1,240,385 | 5 | 0 / 0 | oracle |
+| 0.8B | Incremental | 49.83 | 51.01 | 18.55 | 8 | 1,240,385 | 5 | 0 / 0 | pass |
+| 0.8B | + selective | 63.79 | 66.83 | 24.30 | 8 | 1,240,385 | 5 | 0 / 0 | pass |
+| 0.8B | + batching | 66.57 | 66.94 | 24.28 | 8 | 1,240,385 | 5 | 0 / 2 | pass |
+| 0.8B | + warm-up | 66.38 | 67.52 | 24.27 | 8 | 1,240,385 | 5 | 0 / 2 | pass |
+| 2B | Reference | 57.58 | 62.42 | 19.14 | 10 | 1,240,385 | 5 | 0 / 0 | oracle |
+| 2B | Incremental | 52.75 | 56.96 | 19.05 | 8 | 1,240,385 | 5 | 0 / 0 | pass |
+| 2B | + selective | 61.68 | 63.63 | 21.27 | 8 | 992,564 | 4 | 0 / 0 | pass |
+| 2B | + batching | 60.48 | 64.15 | 21.13 | 8 | 992,564 | 4 | 0 / 2 | pass |
+| 2B | + warm-up | 62.30 | 65.42 | 21.46 | 8 | 992,564 | 4 | 0 / 2 | pass |
+| 4B | Reference | 147.34 | 157.30 | 50.12 | 10 | 1,240,385 | 5 | 0 / 0 | oracle |
+| 4B | Incremental | 133.33 | 141.44 | 46.60 | 8 | 1,240,385 | 5 | 0 / 0 | pass |
+| 4B | + selective | 138.45 | 145.49 | 49.53 | 8 | 992,564 | 4 | 0 / 0 | pass |
+| 4B | + batching | 139.39 | 148.93 | 49.90 | 8 | 992,564 | 4 | 0 / 2 | pass |
+| 4B | + warm-up | 141.36 | 189.04 | 49.93 | 8 | 992,564 | 4 | 0 / 2 | pass |
 
-This is the release-build strategy matrix from `MLXModelRuntimeTests/testStrategyMatrixBenchmark`,
-10 iterations per row, on the same M5 Pro. Each iteration scores one root, two one-token branches,
-and two two-token branches. The output-parity column compares argmax plus top-8 IDs against the
-reference row. `batch_hits` is zero here by design: this Qwen 3.5 hybrid cache trips the capability
-gate after its packed rows changed near-tied candidates. The true device-batch implementation is
-still present for ordinary KV-cache layouts; this artifact does not claim a hit on an unsupported
-hybrid layout.
+`incremental+full` is the measured winner and the production setting for these hybrid-cache
+catalog models. Packed device batching remains implemented for positively identified ordinary KV
+caches, but all installed Qwen bundles correctly fall back. Selective transfer also falls back to
+full vocabulary when the raw-top boundary is tied; the fallback preserves exact sampler semantics.
 
-| Variant | Generation p50 | Generation p95 | First visible | Forward calls | Branch token positions | Materialized logits | Peak memory | Output parity |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Reference | 47.83 ms | 50.20 ms | 16.06 ms | 5 | 10 | 1,240,385 | 1,522.75 MB | oracle |
-| Incremental | 43.50 ms | 50.33 ms | 17.01 ms | 5 | 8 | 1,240,385 | 1,544.88 MB | pass |
-| + selective | 50.41 ms | 55.69 ms | 19.74 ms | 5 | 8 | 1,240,385 | 1,552.48 MB | pass |
-| + batching | 60.24 ms | 67.02 ms | 22.36 ms | 5 | 8 | 1,240,385 | 1,565.12 MB | pass |
-| + warm-up | 52.00 ms | 55.85 ms | 19.72 ms | 5 | 8 | 1,240,385 | 1,568.92 MB | pass |
-| + provisional | 51.75 ms | 56.52 ms | 18.73 ms | 5 | 8 | 1,240,385 | 1,572.34 MB | pass |
+## Full KeyTypeBench results
 
-Additional counters from the same run:
+Every model ran all public rows: smoke 36, core 700, edge 300, policy 72, latency 100. Edge used
+the same mid-line/FIM opt-in for both sides. MLX reference and production rows used identical
+prewarm and decoder settings.
 
-| Variant | Full-vocab materializations | Batch hits | Batch fallbacks |
-| --- | ---: | ---: | ---: |
-| Reference | 5 | 0 | 0 |
-| Incremental | 5 | 0 | 2 |
-| + selective | 5 | 0 | 2 |
-| + batching | 5 | 0 | 2 |
-| + warm-up | 5 | 0 | 2 |
-| + provisional | 5 | 0 | 2 |
+### Exact runtime parity
 
-The selective row still reports full-vocabulary materialization for this workload because the
-6-bit logits repeatedly tie at the raw-top-256 boundary and the K+1 safety rule correctly falls
-back to the full row. Exact required-prefix requests are a different path: they transfer only the
-profile-enumerated token IDs and preserve duplicate IDs. This is a correctness result and a clear
-follow-up optimization target, not evidence of a selective-transfer speedup on this bundle.
+| MLX model | Smoke | Core | Edge | Policy | Latency | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.8B | 36/36 | 700/700 | 300/300 | 72/72 | 100/100 | 1,208/1,208 |
+| 2B | 36/36 | 700/700 | 300/300 | 72/72 | 100/100 | 1,208/1,208 |
+| 4B | 36/36 | 700/700 | 300/300 | 72/72 | 100/100 | 1,208/1,208 |
+| **Total** | **108/108** | **2,100/2,100** | **900/900** | **216/216** | **300/300** | **3,624/3,624** |
 
-## True device-batch parity proof
+All 15 differential reports have an empty mismatch list. This proves optimized-runtime parity for
+the measured datasets. It is not evidence that the post-trained MLX models are good completion
+models.
 
-The installed Qwen 3.5 bundles use hybrid Mamba caches and therefore do not exercise the safe
-packed-row path. A deterministic KV-only MLX test does exercise it:
+### Quality and end-to-end evaluator latency
+
+The table reports aggregate utility score and total evaluator p50/p95 in milliseconds. GGUF and
+MLX are shown separately because their model provenance differs; no cross-backend quality
+superiority claim is valid.
+
+| Model/backend | Smoke | Core | Edge | Policy | Latency |
+| --- | --- | --- | --- | --- | --- |
+| 0.8B MLX | .397; 98/126 | .171; 175/918 | .293; 70/301 | .917; 0/0 | .086; 75/115 |
+| 0.8B GGUF | .369; 68/173 | .172; 76/109 | .315; 68/148 | .917; 0/0 | .087; 76/148 |
+| 2B MLX | .369; 101/121 | .169; 202/1,244 | .289; 142/393 | .917; 0/0 | .086; 114/324 |
+| 2B GGUF | .369; 121/199 | .200; 175/339 | .334; 117/187 | .917; 0/0 | .135; 140/208 |
+| 4B MLX | .386; 269/368 | .201; 451/1,523 | .311; 175/741 | .917; 0/0 | .150; 224/893 |
+| 4B GGUF | .508; 280/446 | .198; 346/627 | .334; 406/656 | .917; 0/0 | .109; 516/694 |
+
+The full evaluator shows mixed p50 results and large MLX p95 regressions on core. The current MLX
+models therefore remain opt-in Experimental choices; GGUF remains the default.
+
+## Validation commands
 
 ```sh
-swift test --package-path Packages/MLXModelRuntime \
+swift test -c release --package-path Packages/AutocompleteCore
+swift test -c release --package-path Packages/TokenProfiles
+swift test -c release --package-path Packages/ConstrainedGeneration
+swift test -c release --package-path Packages/KeyTypeBench
+swift test -c release --package-path Packages/ModelManagement
+swift test -c release --package-path Packages/MLXProfileBuilder
+swift test -c release --package-path Packages/MLXModelRuntime
+
+KEYTYPE_MLX_08B_MODEL_DIR=".../Qwen3.5-0.8B-MLX-6bit" \
+KEYTYPE_MLX_2B_MODEL_DIR=".../Qwen3.5-2B-4bit" \
+KEYTYPE_MLX_4B_MODEL_DIR=".../Qwen3.5-4B-MLX-4bit" \
+swift test -c release --package-path Packages/ModelManagement \
+  --filter MLXModelPreflightTests/testAllPinnedBundlesPassLivePreflight
+
+Scripts/xcodebuild-keytype.sh -workspace KeyType.xcworkspace -scheme KeyType \
+  -configuration Release -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
+```
+
+Runtime benchmarks use `testWarmAnchoredLatencyBenchmark` with the corresponding MLX/GGUF
+environment variables. Strategy matrices use `KEYTYPE_MLX_RUN_MATRIX=1` and
+`KEYTYPE_MLX_MATRIX_ITERATIONS=30`. Quality runs use the Release `KeyTypeBench` executable and
+write the local raw evidence under
+`KeyTypeBench-20260603/Results/native-mlx-pr1-20260818/`.
+
+The synthetic positive-capability batching proof is:
+
+```sh
+swift test -c release --package-path Packages/MLXModelRuntime \
   --filter MLXModelRuntimeTests/testDeviceBatchingUsesOneForwardPerFrontierDepthForKVOnlyModel
 ```
 
-That test reports two batched frontier hits, four packed rows, three total forwards (one anchor
-prefill plus two frontier depths), five decoded token positions, zero batch fallbacks, and exact
-reference output parity. This is the proof for the implementation path; the Qwen matrix above is
-the proof that the capability gate refuses an unsafe hybrid-cache batch.
+It requires two batch hits, four packed rows, three forwards, zero fallbacks, and exact reference
+parity.
+
+## Limits
+
+- No energy measurement was captured.
+- The runtime microbenchmark is not keyboard-event-to-overlay latency.
+- The quality datasets do not turn post-trained MLX conversions into Base checkpoints.
+- The current hybrid Qwen cache never takes the packed-row device-batch path.
+- Raw-top ties may require full-vocabulary materialization.
+- MTP remains out of scope.

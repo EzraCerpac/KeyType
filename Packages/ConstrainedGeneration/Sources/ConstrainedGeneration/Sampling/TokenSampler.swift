@@ -59,9 +59,19 @@ enum TokenSampler {
         let preselectCount = constrained || preselected
             ? logits.count
             : min(logits.count, max(configuration.topK * 4, 256))
-        let candidates = preselectCount < logits.count
-            ? topByLogit(logits, count: preselectCount)
-            : logits
+        let candidates: [TokenLogit]
+        if preselectCount < logits.count {
+            candidates = topByLogit(logits, count: preselectCount)
+        } else if preselected {
+            // Selective runtimes are allowed to return their exact raw-top set in any order.
+            // Canonicalize that bounded set before the Float softmax sum so it is bit-for-bit
+            // identical to the vocabulary-wide pre-selection path. Summing the same exp values in
+            // heap order versus ranked order is enough to change log probabilities and, near a
+            // threshold, the top-p pool or a later beam decision.
+            candidates = logits.sorted(by: ranksBefore)
+        } else {
+            candidates = logits
+        }
 
         // 1. Mask + bias + temperature-scale the admissible tokens. The global argmax (over the
         //    pre-exclusion candidates, which include EOS/EOT/stop) is tracked here so the engine
@@ -145,11 +155,23 @@ enum TokenSampler {
         var heap = [TokenLogit]()
         heap.reserveCapacity(count)
 
+        func isWorse(_ lhs: TokenLogit, than rhs: TokenLogit) -> Bool {
+            lhs.logit != rhs.logit
+                ? lhs.logit < rhs.logit
+                : lhs.tokenID > rhs.tokenID
+        }
+
+        func isBetter(_ lhs: TokenLogit, than rhs: TokenLogit) -> Bool {
+            lhs.logit != rhs.logit
+                ? lhs.logit > rhs.logit
+                : lhs.tokenID < rhs.tokenID
+        }
+
         func siftUp(_ start: Int) {
             var child = start
             while child > 0 {
                 let parent = (child - 1) / 2
-                if heap[child].logit < heap[parent].logit {
+                if isWorse(heap[child], than: heap[parent]) {
                     heap.swapAt(child, parent)
                     child = parent
                 } else {
@@ -164,12 +186,12 @@ enum TokenSampler {
             while true {
                 let left = 2 * parent + 1
                 let right = 2 * parent + 2
-                var smallest = parent
-                if left < n && heap[left].logit < heap[smallest].logit { smallest = left }
-                if right < n && heap[right].logit < heap[smallest].logit { smallest = right }
-                if smallest == parent { break }
-                heap.swapAt(parent, smallest)
-                parent = smallest
+                var worst = parent
+                if left < n && isWorse(heap[left], than: heap[worst]) { worst = left }
+                if right < n && isWorse(heap[right], than: heap[worst]) { worst = right }
+                if worst == parent { break }
+                heap.swapAt(parent, worst)
+                parent = worst
             }
         }
 
@@ -177,11 +199,20 @@ enum TokenSampler {
             if heap.count < count {
                 heap.append(logit)
                 siftUp(heap.count - 1)
-            } else if logit.logit > heap[0].logit {
+            } else if isBetter(logit, than: heap[0]) {
                 heap[0] = logit
                 siftDown(0)
             }
         }
-        return heap
+        // MLX's device-side raw-top selector uses the same canonical order. Keeping it here is
+        // semantically important: Float addition is order-dependent, and branch scores accumulate
+        // the resulting log probabilities over several beam levels.
+        return heap.sorted(by: ranksBefore)
+    }
+
+    private static func ranksBefore(_ lhs: TokenLogit, _ rhs: TokenLogit) -> Bool {
+        lhs.logit != rhs.logit
+            ? lhs.logit > rhs.logit
+            : lhs.tokenID < rhs.tokenID
     }
 }

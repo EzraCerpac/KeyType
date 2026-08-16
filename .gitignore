@@ -26,6 +26,7 @@ build/
 .swiftpm/
 Packages/*/.build/
 Package.resolved
+!KeyType.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
 # Local secrets / config
 *.xcconfig.local

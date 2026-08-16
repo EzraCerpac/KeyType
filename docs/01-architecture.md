@@ -89,9 +89,9 @@ unchanged).
 
 `MLXModelRuntime` is an opt-in native MLX backend. It loads local MLX safetensor directories through
 the released `mlx-swift-lm` loader, adapts the Hugging Face tokenizer, owns MLX cache snapshots in
-an actor, and implements the same prepare/decode/anchored/batched contract. Its first version is
-deliberately sequential and correctness-first; `RankedLocalModelRuntime` is an optional seam for
-later device-side masking and top-k. It is not wired as the shipped default, and MTP is intentionally
+an actor, and implements the same prepare/decode/anchored/batched contract. Runtime-side selective
+logits stay behind `SelectiveLogitRuntime`, the seam consumed by constrained generation. It is not
+wired as the shipped default, and MTP is intentionally
 out of scope until the ordinary path has independent quality and latency evidence.
 
 ### `ConstrainedGeneration` — the decoding loop ✅(multi-branch)

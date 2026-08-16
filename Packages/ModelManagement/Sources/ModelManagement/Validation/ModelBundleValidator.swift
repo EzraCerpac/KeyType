@@ -40,4 +40,29 @@ public enum ModelBundleValidator {
             }
         }
     }
+
+    /// Production preflight gate. A matching receipt avoids rereading multi-gigabyte weights.
+    /// Missing or stale receipts always fall back to the full manifest digest check.
+    @discardableResult
+    public static func validateForPreflight(
+        directory: URL,
+        manifest: SupportedMLXModel
+    ) throws -> MLXBundleValidationReceipt? {
+        if let receipt = MLXBundleValidationReceipt.loadValidBundleReceipt(
+            directory: directory,
+            manifest: manifest
+        ) {
+            return receipt
+        }
+
+        try validate(directory: directory, manifest: manifest, verifyDigests: true)
+        try? MLXBundleValidationReceipt.recordBundleIntegrity(
+            directory: directory,
+            manifest: manifest
+        )
+        return MLXBundleValidationReceipt.loadValidBundleReceipt(
+            directory: directory,
+            manifest: manifest
+        )
+    }
 }

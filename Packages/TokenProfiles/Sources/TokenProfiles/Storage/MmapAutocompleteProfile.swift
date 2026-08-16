@@ -71,6 +71,9 @@ public final class MmapAutocompleteProfile: AutocompleteProfile {
 
     /// Cached per-mode bias overrides. Maps `(mode, tokenID)` to the override delta.
     private let biasOverrides: [BiasMode: [TokenID: Float]]
+    /// IDs intentionally absent from first-byte buckets: excluded or byte-empty tokens.
+    /// Kept once at open time so required-prefix lookup never scans the whole vocabulary.
+    private let prefixBucketSideIDs: [TokenID]
 
     // MARK: - Open
 
@@ -212,6 +215,21 @@ public final class MmapAutocompleteProfile: AutocompleteProfile {
         self.trieNodesOffset = nodesStart
         self.trieEdgesOffset = edgesStart
         self.biasOverrides = biasOverrides
+        let tokenTable = sections[.tokenTable]!
+        self.prefixBucketSideIDs = data.withUnsafeBytes { ptr in
+            var ids: [TokenID] = []
+            for rawID in 0..<Int(header.vocabSize) {
+                let record = TokenProfileRecordRaw(
+                    reading: ptr,
+                    at: Int(tokenTable.offset) + rawID * ACPF.tokenRecordSize
+                )
+                let flags = TokenProfileFlags(rawValue: record.flags)
+                if record.bytesLen == 0 || flags.contains(.excluded) {
+                    ids.append(TokenID(rawID))
+                }
+            }
+            return ids
+        }
     }
 
     // MARK: - AutocompleteProfile
@@ -281,8 +299,34 @@ public final class MmapAutocompleteProfile: AutocompleteProfile {
     public func tokenAllowed(_ tokenID: TokenID, afterRequiredPrefix prefix: [UInt8]) -> Bool {
         guard !prefix.isEmpty else { return true }
         guard let raw = rawRecord(for: tokenID) else { return false }
-        let tokenBytes = bytes(forRaw: raw)
-        return tokenBytes.starts(with: prefix) || prefix.starts(with: tokenBytes)
+        return tokenBytes(raw, overlap: prefix)
+    }
+
+    public func tokenIDs(afterRequiredPrefix prefix: [UInt8]) -> [TokenID] {
+        guard let firstByte = prefix.first else {
+            return (0..<vocabularySize).map(TokenID.init)
+        }
+
+        let section = sections[.prefixBuckets]!
+        let sectionStart = Int(section.offset)
+        let idsStart = sectionStart + 257 * MemoryLayout<UInt32>.size
+        var result: [TokenID] = []
+        data.withUnsafeBytes { ptr in
+            let start = Int(ptr.loadLEUInt32(at: sectionStart + Int(firstByte) * 4))
+            let end = Int(ptr.loadLEUInt32(at: sectionStart + (Int(firstByte) + 1) * 4))
+            result.reserveCapacity(end - start + prefixBucketSideIDs.count)
+            for index in start..<end {
+                let id = TokenID(ptr.loadLEInt32(at: idsStart + index * 4))
+                guard let raw = rawRecord(for: id), tokenBytes(raw, overlap: prefix) else { continue }
+                result.append(id)
+            }
+            for id in prefixBucketSideIDs {
+                guard let raw = rawRecord(for: id), tokenBytes(raw, overlap: prefix) else { continue }
+                result.append(id)
+            }
+        }
+        result.sort()
+        return result
     }
 
     // MARK: - Bytes blob
@@ -444,6 +488,20 @@ public final class MmapAutocompleteProfile: AutocompleteProfile {
         guard count > 0 else { return [] }
         return data.withUnsafeBytes { ptr in
             Array(UnsafeRawBufferPointer(rebasing: ptr[start..<start + count]))
+        }
+    }
+
+    private func tokenBytes(_ raw: TokenProfileRecordRaw, overlap prefix: [UInt8]) -> Bool {
+        let bytesSection = sections[.tokenBytes]!
+        let start = Int(bytesSection.offset) + Int(raw.bytesOffset)
+        let count = Int(raw.bytesLen)
+        return data.withUnsafeBytes { ptr in
+            let token = UnsafeRawBufferPointer(rebasing: ptr[start..<start + count])
+            let sharedCount = min(token.count, prefix.count)
+            for index in 0..<sharedCount where token[index] != prefix[index] {
+                return false
+            }
+            return true
         }
     }
 

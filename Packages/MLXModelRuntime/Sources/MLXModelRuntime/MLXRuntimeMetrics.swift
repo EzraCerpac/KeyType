@@ -10,6 +10,8 @@ public enum MLXRuntimeCancellationStage: String, CaseIterable, Hashable, Sendabl
 public struct MLXRuntimeMetricsSnapshot: Sendable, Equatable {
     public let forwardCalls: Int
     public let decodedTokenPositions: Int
+    public let anchorTokenPositions: Int
+    public let branchTokenPositions: Int
     public let cacheCopies: Int
     public let frontierHits: Int
     public let frontierMisses: Int
@@ -26,6 +28,8 @@ public struct MLXRuntimeMetricsSnapshot: Sendable, Equatable {
     fileprivate init(metrics: MLXRuntimeMetrics) {
         forwardCalls = metrics.forwardCalls
         decodedTokenPositions = metrics.decodedTokenPositions
+        anchorTokenPositions = metrics.anchorTokenPositions
+        branchTokenPositions = metrics.branchTokenPositions
         cacheCopies = metrics.cacheCopies
         frontierHits = metrics.frontierHits
         frontierMisses = metrics.frontierMisses
@@ -45,6 +49,8 @@ public struct MLXRuntimeMetricsSnapshot: Sendable, Equatable {
 public struct MLXRuntimeMetrics: Sendable, Equatable {
     public private(set) var forwardCalls: Int
     public private(set) var decodedTokenPositions: Int
+    public private(set) var anchorTokenPositions: Int
+    public private(set) var branchTokenPositions: Int
     public private(set) var cacheCopies: Int
     public private(set) var frontierHits: Int
     public private(set) var frontierMisses: Int
@@ -61,6 +67,8 @@ public struct MLXRuntimeMetrics: Sendable, Equatable {
     public init() {
         forwardCalls = 0
         decodedTokenPositions = 0
+        anchorTokenPositions = 0
+        branchTokenPositions = 0
         cacheCopies = 0
         frontierHits = 0
         frontierMisses = 0
@@ -93,6 +101,14 @@ public struct MLXRuntimeMetrics: Sendable, Equatable {
 
     public mutating func recordDecodedTokenPositions(_ count: Int) {
         decodedTokenPositions += nonNegative(count)
+    }
+
+    public mutating func recordAnchorTokenPositions(_ count: Int) {
+        anchorTokenPositions += nonNegative(count)
+    }
+
+    public mutating func recordBranchTokenPositions(_ count: Int) {
+        branchTokenPositions += nonNegative(count)
     }
 
     public mutating func recordCacheCopy() {

@@ -23,6 +23,8 @@ final class MLXRuntimeMetricsTests: XCTestCase {
         metrics.recordForwardCall(decodedTokenPositions: 4)
         metrics.recordForwardCall(decodedTokenPositions: 2)
         metrics.recordDecodedTokenPositions(3)
+        metrics.recordAnchorTokenPositions(4)
+        metrics.recordBranchTokenPositions(5)
         metrics.recordCacheCopy()
         metrics.recordCacheCopy()
         metrics.recordFrontierHit()
@@ -36,6 +38,8 @@ final class MLXRuntimeMetricsTests: XCTestCase {
 
         XCTAssertEqual(metrics.forwardCalls, 2)
         XCTAssertEqual(metrics.decodedTokenPositions, 9)
+        XCTAssertEqual(metrics.anchorTokenPositions, 4)
+        XCTAssertEqual(metrics.branchTokenPositions, 5)
         XCTAssertEqual(metrics.cacheCopies, 2)
         XCTAssertEqual(metrics.frontierHits, 1)
         XCTAssertEqual(metrics.frontierMisses, 1)

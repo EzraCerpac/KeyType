@@ -16,7 +16,7 @@ struct MLXProfileBuildCommand: AsyncParsableCommand {
     var modelDirectory: String
 
     @Option(name: .long, help: "Tokenizer family identifier stamped into the profile header.")
-    var family: String = "qwen3-v151936"
+    var family: String
 
     @Option(name: .long, help: "Output ACPF path. Defaults to KeyType's model profile directory.")
     var output: String?

@@ -22,7 +22,7 @@ The MLX runtime has a gated 200-request warm benchmark. It requires a local mode
 load plus warm p50/p90/p95 values without making timing assertions:
 
 ```sh
-KEYTYPE_MLX_MODEL_DIR="…/Qwen3.5-2B-4bit" \\
+KEYTYPE_MLX_MODEL_DIR="…/Qwen3.5-2B-MLX-4bit" \\
 KEYTYPE_MLX_RUN_BENCHMARK=1 \\
 swift test -c release --package-path Packages/MLXModelRuntime \\
   --filter MLXModelRuntimeTests/testWarmAnchoredLatencyBenchmark
@@ -39,16 +39,16 @@ swift test -c release --package-path Packages/ModelRuntime \\
 Run the all-bundle release gate with the three local bundle directories:
 
 ```sh
-KEYTYPE_MLX_08B_MODEL_DIR="…/Qwen3.5-0.8B-6bit" \\
-KEYTYPE_MLX_2B_MODEL_DIR="…/Qwen3.5-2B-4bit" \\
+KEYTYPE_MLX_08B_MODEL_DIR="…/Qwen3.5-0.8B-MLX-6bit" \\
+KEYTYPE_MLX_2B_MODEL_DIR="…/Qwen3.5-2B-MLX-4bit" \\
 KEYTYPE_MLX_4B_MODEL_DIR="…/Qwen3.5-4B-MLX-4bit" \\
-swift test --package-path Packages/ModelManagement \\
+swift test -c release --package-path Packages/ModelManagement \\
   --filter MLXModelPreflightTests/testAllPinnedBundlesPassLivePreflight
 ```
 
 ### 2026-08-15 M5 Pro release baseline
 
-The native MLX comparison covers all three public launch bundles against matching Qwen3.5 GGUF
+The native MLX comparison covers all three pinned catalog bundles against matching Qwen3.5 GGUF
 variants on a 24 GB Apple M5 Pro. It uses 200 randomized warm anchored requests and records cold
 load, first-visible, warm p50/p90/p95, prompt tokens, forward passes, and sampled test-process RSS.
 The complete table, pinned revisions, hashes, commands, and limits are in the

@@ -136,7 +136,11 @@ row here.**
 | 114 | Lower spellcheck correction model margin | correction/model-runtime |
 | 115 | Remove aggressive correction mode | correction/settings |
 | 116 | Add an opt-in native MLX runtime without changing the shipped backend | model-runtime |
-| 117 | Ship only pinned, validated MLX Base bundles | model-runtime/model-management |
+| 117 | Pin and validate MLX bundles (superseded by ADR-121) | model-runtime/model-management |
+| 118 | Keep MLX frontier reuse optional and replay-safe | model-runtime/performance |
+| 119 | Gate MLX selective transfer and device batching by parity | model-runtime/performance |
+| 120 | Make MLX optimization evidence inspectable in the benchmark rows | benchmark/model-runtime |
+| 121 | Treat current MLX conversions as explicit experimental choices | model-runtime/model-management |
 
 ---
 
@@ -3613,7 +3617,7 @@ text. Both are now closed:
 ## ADR-117 — Ship only pinned, validated MLX Base bundles
 
 - Date: 2026-08-15
-- Status: accepted
+- Status: superseded by ADR-121
 - Context: MLX models are directories, not one GGUF file, and display names alone do not prove that
   a tokenizer, quantization, or conversion is the tested artifact. The 0.8B, 2B, and 4B Qwen 3.5
   conversions are curated MLX Community artifacts, not Qwen-published MLX weights. Their cards name
@@ -3689,3 +3693,23 @@ text. Both are now closed:
 - Consequences: A paired report can distinguish a real optimization from a timing fluctuation and
   can explain a selective or batching miss. Provenance is explicit for catalog MLX bundles; an
   uncatalogued path remains marked unknown instead of receiving an invented identity.
+
+## ADR-121 — Treat current MLX conversions as explicit experimental choices
+
+- Date: 2026-08-18
+- Status: accepted
+- Context: ADR-117 described the three pinned MLX Community conversions as Base bundles and made
+  the 2B entry the onboarding recommendation. The conversion model cards instead identify the
+  post-trained Qwen checkpoints. That provenance is not sufficient for KeyType's base-model
+  continuation contract, and the MLX tokenizer exposes a different vocabulary size from the
+  shipped GGUF profile family.
+- Decision: Mark every current MLX catalog entry as `postTrained`, label it Experimental, and
+  return no MLX automatic recommendation. Users may still opt in explicitly. Give the MLX
+  tokenizer a digest- and vocabulary-qualified ACPF family, so it can never reuse or overwrite
+  the GGUF profile. Use the model's declared runtime capability to pass conservative
+  incremental/full options during production preflight. Cache only a receipt whose catalog
+  manifest and file metadata still match; any drift requires a new full manifest digest pass.
+- Consequences: The shipped GGUF Base model remains the safe default. Existing MLX downloads do
+  not become silently selected after an update, and the profile collision is removed. A future
+  Qwen-published Base MLX bundle can be recommended only after adding a distinct catalog entry,
+  pinned provenance, live preflight, and parity evidence.

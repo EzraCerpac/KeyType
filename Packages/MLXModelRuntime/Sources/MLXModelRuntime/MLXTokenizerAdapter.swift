@@ -7,18 +7,20 @@ import TokenProfiles
 /// Adapts the tokenizer supplied by `mlx-swift-lm` to KeyType's tokenizer contract.
 ///
 /// `mlx-swift-lm` exposes token strings rather than a llama-style `token_to_piece` byte API.
-/// Ordinary token strings are decoded for their UTF-8 bytes. Byte-fallback tokens are represented
-/// as `<0xHH>` strings; those must be parsed directly because singleton Unicode decoding replaces
+/// ByteLevel BPE token strings use a reversible 256-scalar alphabet, while byte-fallback tokens use
+/// `<0xHH>`. Both must be reversed before Unicode decoding because singleton decoding replaces
 /// incomplete UTF-8 bytes with U+FFFD.
 public struct MLXTokenizerAdapter: ModelTokenizing, @unchecked Sendable {
     private let tokenizer: any MLXLMCommon.Tokenizer
     private let specialTokenIDs: Set<TokenID>
+    private let usesByteLevelAlphabet: Bool
 
     public let vocabularySize: Int
 
     public init(tokenizer: any MLXLMCommon.Tokenizer, vocabularySize: Int) {
         self.tokenizer = tokenizer
         self.vocabularySize = vocabularySize
+        self.usesByteLevelAlphabet = Self.hasCompleteByteLevelAlphabet(tokenizer)
 
         var specialIDs = Set<TokenID>()
         let knownMarkers = [
@@ -81,6 +83,13 @@ public struct MLXTokenizerAdapter: ModelTokenizing, @unchecked Sendable {
             return [byte]
         }
 
+        if usesByteLevelAlphabet,
+           let token = tokenizer.convertIdToToken(id),
+           let bytes = Self.byteLevelBytes(from: token)
+        {
+            return bytes
+        }
+
         let piece = tokenizer.decode(tokenIds: [id], skipSpecialTokens: false)
         return Array(piece.utf8)
     }
@@ -124,6 +133,53 @@ public struct MLXTokenizerAdapter: ModelTokenizing, @unchecked Sendable {
         }
         return value
     }
+
+    /// ByteLevel is not exposed by the tokenizer protocol. Prove the tokenizer uses it by checking
+    /// that every member of the canonical 256-scalar alphabet round-trips through the vocabulary.
+    /// This keeps ordinary Unicode tokenizers on the singleton-decode fallback.
+    private static func hasCompleteByteLevelAlphabet(
+        _ tokenizer: any MLXLMCommon.Tokenizer
+    ) -> Bool {
+        byteLevelAlphabet.allSatisfy { scalar in
+            let token = String(scalar)
+            guard let id = tokenizer.convertTokenToId(token) else { return false }
+            return tokenizer.convertIdToToken(id) == token
+        }
+    }
+
+    private static func byteLevelBytes(from token: String) -> [UInt8]? {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(token.unicodeScalars.count)
+        for scalar in token.unicodeScalars {
+            guard let byte = byteLevelScalarToByte[scalar.value] else { return nil }
+            bytes.append(byte)
+        }
+        return bytes
+    }
+
+    /// Canonical GPT-2/Hugging Face ByteLevel byte-to-Unicode alphabet.
+    private static let byteLevelAlphabet: [Unicode.Scalar] = {
+        let directlyRepresented = Set(
+            Array(0x21...0x7E) + Array(0xA1...0xAC) + Array(0xAE...0xFF)
+        )
+        var nextSyntheticScalar = 0x100
+        return (0...0xFF).map { byte in
+            let scalarValue: Int
+            if directlyRepresented.contains(byte) {
+                scalarValue = byte
+            } else {
+                scalarValue = nextSyntheticScalar
+                nextSyntheticScalar += 1
+            }
+            return Unicode.Scalar(scalarValue)!
+        }
+    }()
+
+    private static let byteLevelScalarToByte: [UInt32: UInt8] = {
+        Dictionary(uniqueKeysWithValues: byteLevelAlphabet.enumerated().map { byte, scalar in
+            (scalar.value, UInt8(byte))
+        })
+    }()
 }
 
 public enum MLXTokenizerError: Error, Equatable, CustomStringConvertible {

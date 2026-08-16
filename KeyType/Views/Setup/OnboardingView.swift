@@ -27,6 +27,19 @@ struct OnboardingView: View {
     @State private var step: Step = .welcome
     @State private var selectedModelFilename: String = ModelContainer.defaultModelFilename
 
+    /// Small, synchronous seam for testing the onboarding-to-settings handoff without driving a
+    /// macOS window. The real view calls this only after `selectedModelIsReady` is true.
+    @discardableResult
+    static func persistSelectedModelIfReady(
+        _ selectedModelFilename: String,
+        isReady: Bool,
+        settings: SettingsStore
+    ) -> Bool {
+        guard isReady, settings.selectedModelFilename != selectedModelFilename else { return false }
+        settings.selectedModelFilename = selectedModelFilename
+        return true
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let index = step.progressIndex {
@@ -53,7 +66,9 @@ struct OnboardingView: View {
         .task {
             permissions.refresh()
             modelSetup.refresh()
-            if settings.selectedModelFilename == nil, let recommendedModelID = modelSetup.recommendedModelID {
+            if let savedModelFilename = settings.selectedModelFilename {
+                selectedModelFilename = savedModelFilename
+            } else if let recommendedModelID = modelSetup.recommendedModelID {
                 selectedModelFilename = recommendedModelID
             }
         }
@@ -112,6 +127,7 @@ struct OnboardingView: View {
                 next: .privacy,
                 canContinue: selectedModelIsReady,
                 disabledHint: "Set up a model, or choose “Set up later”.",
+                onContinue: persistSelectedModel,
                 trailingAccessory: selectedModelIsReady ? nil : AnyView(
                     Button("Set up later") { step = .privacy }
                         .buttonStyle(.link)
@@ -131,6 +147,7 @@ struct OnboardingView: View {
         next: Step,
         canContinue: Bool,
         disabledHint: String = "",
+        onContinue: @escaping () -> Void = {},
         trailingAccessory: AnyView? = nil
     ) -> some View {
         HStack {
@@ -138,7 +155,10 @@ struct OnboardingView: View {
                 .controlSize(.large)
             Spacer()
             if let trailingAccessory { trailingAccessory }
-            Button("Continue") { step = next }
+            Button("Continue") {
+                onContinue()
+                step = next
+            }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(!canContinue)
@@ -147,8 +167,24 @@ struct OnboardingView: View {
     }
 
     private func finish() {
+        persistSelectedModel()
         markCompleted()
         dismissWindow(id: AppDelegate.onboardingWindowID)
+    }
+
+    /// Commit the model chosen by onboarding only after its validation state is ready. For a ready
+    /// MLX bundle, `selectModel` emits the existing readiness callback without running preflight a
+    /// second time; the app delegate remains the single owner of the engine reload.
+    private func persistSelectedModel() {
+        guard selectedModelIsReady else { return }
+        Self.persistSelectedModelIfReady(
+            selectedModelFilename,
+            isReady: true,
+            settings: settings
+        )
+        if let model = modelSetup.mlxCatalog.first(where: { $0.id == selectedModelFilename }) {
+            modelSetup.selectModel(model)
+        }
     }
 
     private var selectedModelIsReady: Bool {
@@ -217,7 +253,7 @@ struct OnboardingView: View {
             subtitle: "Everything runs locally on your Mac. Pick one to download, or use one you've already added."
         )
         VStack(spacing: 10) {
-            Text("MLX models are optimized for Apple silicon. The recommended option is preselected when your Mac supports it.")
+            Text("MLX models are optimized for Apple silicon. These experimental conversions are optional; the base GGUF model remains the default.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)

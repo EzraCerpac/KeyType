@@ -5,12 +5,16 @@ import XCTest
 
 final class MLXModelCatalogTests: XCTestCase {
     func testCatalogContainsTheThreeCuratedQwenConversions() {
-        XCTAssertEqual(MLXModelCatalog.models.map(\.onboardingLabel), ["Fastest", "Recommended", "Higher capacity"])
+        XCTAssertEqual(MLXModelCatalog.models.map(\.onboardingLabel), ["Experimental", "Experimental", "Experimental"])
         XCTAssertEqual(Set(MLXModelCatalog.models.map(\.id)).count, 3)
         XCTAssertTrue(MLXModelCatalog.models.allSatisfy { $0.sourceModelRepository.hasPrefix("Qwen/Qwen3.5-") })
         XCTAssertTrue(MLXModelCatalog.models.allSatisfy { !$0.id.contains("Base") })
         XCTAssertTrue(MLXModelCatalog.models.allSatisfy { $0.immutableRevision.count == 40 })
-        XCTAssertTrue(MLXModelCatalog.models.allSatisfy { $0.expectedTokenizerDigest == "a5ef0db942b70a225a6ca8f8b4e5fe80" })
+        XCTAssertTrue(MLXModelCatalog.models.allSatisfy { $0.expectedTokenizerDigest == "26b3789c732204d46b8c7e6e4b8f9f0f" })
+        XCTAssertTrue(MLXModelCatalog.models.allSatisfy { !$0.isBaseModel })
+        XCTAssertTrue(MLXModelCatalog.models.allSatisfy { $0.provenance.sourceRepository == $0.sourceModelRepository })
+        XCTAssertEqual(Set(MLXModelCatalog.models.map(\.tokenizerFamily)).count, 1)
+        XCTAssertTrue(MLXModelCatalog.models[0].tokenizerFamily.contains("mlx-v248077"))
     }
 
     func testCatalogPinsEveryLoaderRequiredFile() {
@@ -21,13 +25,11 @@ final class MLXModelCatalogTests: XCTestCase {
         }
     }
 
-    func testRecommendedModelIsAvailableOnTwentyFourGiBMacs() throws {
-        let model = try XCTUnwrap(MLXModelCatalog.recommended(
+    func testPostTrainedConversionsAreNeverRecommended() {
+        XCTAssertNil(MLXModelCatalog.recommended(
             forPhysicalMemoryBytes: 24 * 1_073_741_824,
             architecture: .arm64
         ))
-        XCTAssertEqual(model.onboardingLabel, "Recommended")
-        XCTAssertEqual(model.quantization, "4-bit")
     }
 
     func testHardwareFilteredCatalogDoesNotOfferUnsupportedBundles() {
@@ -36,14 +38,11 @@ final class MLXModelCatalogTests: XCTestCase {
             architecture: .arm64
         )
 
-        XCTAssertEqual(models.map(\.onboardingLabel), ["Fastest"])
-        XCTAssertEqual(
-            MLXModelCatalog.recommended(
-                forPhysicalMemoryBytes: 8 * 1_073_741_824,
-                architecture: .arm64
-            )?.onboardingLabel,
-            "Fastest"
-        )
+        XCTAssertEqual(models.map(\.onboardingLabel), ["Experimental"])
+        XCTAssertNil(MLXModelCatalog.recommended(
+            forPhysicalMemoryBytes: 8 * 1_073_741_824,
+            architecture: .arm64
+        ))
         XCTAssertNil(MLXModelCatalog.recommended(
             forPhysicalMemoryBytes: 4 * 1_073_741_824,
             architecture: .arm64

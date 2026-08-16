@@ -256,6 +256,95 @@ final class CompletionController {
         case unavailable(String)
     }
 
+    /// Monotonic identity for one prompt generation. Task cancellation is cooperative, so a
+    /// decoder can still deliver a callback after a newer snapshot has arrived. The gate gives
+    /// every callback a cheap, main-actor check before it is allowed to touch the overlay.
+    struct GenerationIdentity: Equatable, Sendable {
+        let serial: UInt64
+        let contextKey: String
+    }
+
+    struct GenerationGate {
+        private var serial: UInt64 = 0
+        private var provisionalOpenSerial: UInt64?
+
+        mutating func begin(contextKey: String) -> GenerationIdentity {
+            serial &+= 1
+            provisionalOpenSerial = serial
+            return GenerationIdentity(serial: serial, contextKey: contextKey)
+        }
+
+        mutating func invalidate() {
+            serial &+= 1
+            provisionalOpenSerial = nil
+        }
+
+        mutating func closeProvisional(for identity: GenerationIdentity) {
+            guard identity.serial == serial else { return }
+            provisionalOpenSerial = nil
+        }
+
+        func acceptsProvisional(
+            _ identity: GenerationIdentity,
+            requestContextKey: String,
+            latestContextKey: String?,
+            hasFocusedSnapshot: Bool
+        ) -> Bool {
+            identity.serial == serial
+                && provisionalOpenSerial == identity.serial
+                && identity.contextKey == requestContextKey
+                && latestContextKey == requestContextKey
+                && hasFocusedSnapshot
+        }
+
+        func acceptsFinal(
+            _ identity: GenerationIdentity,
+            requestContextKey: String,
+            latestContextKey: String?,
+            hasFocusedSnapshot: Bool
+        ) -> Bool {
+            identity.serial == serial
+                && identity.contextKey == requestContextKey
+                && latestContextKey == requestContextKey
+                && hasFocusedSnapshot
+        }
+    }
+
+    struct ModelLoadIdentity: Equatable, Sendable {
+        let epoch: UInt64
+        let target: String
+    }
+
+    /// Makes model loads and reload shutdown transitions commit-or-discard operations. A stop,
+    /// newer selection, or replacement load invalidates the older identity before it can publish
+    /// an engine or restart loading after an awaited shutdown.
+    struct ModelLoadGate {
+        private var epoch: UInt64 = 0
+
+        mutating func begin(target: String) -> ModelLoadIdentity {
+            epoch &+= 1
+            return ModelLoadIdentity(epoch: epoch, target: target)
+        }
+
+        mutating func invalidate() {
+            epoch &+= 1
+        }
+
+        func isCurrent(_ identity: ModelLoadIdentity) -> Bool {
+            identity.epoch == epoch
+        }
+
+        func accepts(
+            _ identity: ModelLoadIdentity,
+            activeTarget: String?,
+            isLoading: Bool
+        ) -> Bool {
+            identity.epoch == epoch
+                && identity.target == activeTarget
+                && isLoading
+        }
+    }
+
     private let tracker: AccessibilityContextTracker
     private let compatibilityStore: AppCompatibilityStore
     private let settings: SettingsStore
@@ -278,7 +367,9 @@ final class CompletionController {
     /// truncation rules.
     private var promptBuilder = KeyTypeModuleGraph.makePromptBuilder()
     private var generationTask: Task<Void, Never>?
-    private var generationSerial = 0
+    private var modelLoadTask: Task<Void, Never>?
+    private var modelLoadGate = ModelLoadGate()
+    private var generationGate = GenerationGate()
     private var debounceTask: Task<Void, Error>?
     private var warmupTask: Task<Void, Never>?
     private var overlayCalibrationTask: Task<Void, Never>?
@@ -435,21 +526,40 @@ final class CompletionController {
         let adjustments = ThresholdTuner.adjustments(for: telemetry.snapshot())
         let modelFilename = settings.selectedModelFilename ?? ModelContainer.defaultModelFilename
         activeModelFilename = modelFilename
-        Task {
+        let identity = modelLoadGate.begin(target: modelFilename)
+        modelLoadTask = Task {
             do {
                 let loaded = try await Self.buildEngine(
                     compatibilityStore: compatibilityStore,
                     modelFilename: modelFilename,
                     adjustments: adjustments
                 )
+                guard !Task.isCancelled,
+                      self.modelLoadGate.accepts(
+                          identity,
+                          activeTarget: self.activeModelFilename,
+                          isLoading: self.loadState == .loading
+                      ) else {
+                    await loaded.engine.shutdown()
+                    return
+                }
                 self.engine = loaded.engine
                 self.promptBuilder = loaded.promptBuilder
                 self.loadState = .ready
                 self.startStartupWarmup(engine: loaded.engine)
                 self.log.info("Completion engine ready")
             } catch {
+                guard !Task.isCancelled,
+                      self.modelLoadGate.accepts(
+                          identity,
+                          activeTarget: self.activeModelFilename,
+                          isLoading: self.loadState == .loading
+                      ) else { return }
                 self.loadState = .unavailable("\(error)")
                 self.log.error("Completion engine unavailable: \(error, privacy: .public)")
+            }
+            if self.modelLoadGate.isCurrent(identity) {
+                self.modelLoadTask = nil
             }
         }
     }
@@ -461,12 +571,30 @@ final class CompletionController {
     /// concurrent engine builds.
     func reloadModel() {
         let target = settings.selectedModelFilename ?? ModelContainer.defaultModelFilename
-        guard target != activeModelFilename || loadState == .idle else { return }
+        if target == activeModelFilename, loadState == .ready || loadState == .loading { return }
+        invalidateModelLoad()
         activeModelFilename = target
         reset()
         lastGenerationLatencyMs = nil
+        // Block snapshots while the old actor is being shut down. Keeping the reference until the
+        // await completes lets `shutdown()` serialize with any already-running decode, while the
+        // loading state prevents a new completion from starting in this transition window.
+        loadState = .loading
+        let reloadIdentity = modelLoadGate.begin(target: target)
+        let oldEngine = engine
         Task {
-            if let engine { await engine.shutdown() }
+            if let oldEngine { await oldEngine.shutdown() }
+            guard self.modelLoadGate.accepts(
+                reloadIdentity,
+                activeTarget: self.activeModelFilename,
+                isLoading: self.loadState == .loading
+            ) else {
+                // `stop()`/`shutdown()` may have invalidated this reload while its old actor was
+                // draining. The actor is now fully shut down, so do not retain it into the next
+                // start or model load.
+                if self.activeModelFilename == nil { self.engine = nil }
+                return
+            }
             engine = nil
             loadState = .idle
             loadIfNeeded()
@@ -483,15 +611,21 @@ final class CompletionController {
     }
 
     func stop() {
-        guard isRunning else { return }
-        isRunning = false
-        if let listenerToken {
-            tracker.removeListener(listenerToken)
+        if isRunning {
+            isRunning = false
+            if let listenerToken {
+                tracker.removeListener(listenerToken)
+            }
+            listenerToken = nil
         }
-        listenerToken = nil
         overlayCalibrationTask?.cancel()
         overlayCalibrationTask = nil
         overlayCalibrationInFlightKey = nil
+        if loadState == .loading {
+            invalidateModelLoad()
+            loadState = .idle
+            activeModelFilename = nil
+        }
         reset()
     }
 
@@ -502,6 +636,7 @@ final class CompletionController {
     /// and drop our reference so its `deinit` can't race the same teardown. See ADR-021.
     func shutdown() async {
         stop()
+        invalidateModelLoad()
         warmupTask?.cancel()
         overlayCalibrationTask?.cancel()
         overlayCalibrationTask = nil
@@ -512,6 +647,12 @@ final class CompletionController {
             await engine.shutdown()
         }
         engine = nil
+    }
+
+    private func invalidateModelLoad() {
+        modelLoadGate.invalidate()
+        modelLoadTask?.cancel()
+        modelLoadTask = nil
     }
 
     // MARK: - Pipeline
@@ -569,7 +710,7 @@ final class CompletionController {
         // Skip identical re-emits — keep whatever is on screen, no flicker. The one exception is a
         // moved caret with unchanged text (e.g. the user scrolled the field): re-pin the visible
         // suggestion to the new caret rather than leaving it stranded at the old screen position.
-        let key = Self.contextKey(for: context)
+        let key = Self.contextKey(for: context, windowID: snapshot.windowID)
         if key == lastContextKey {
             let shouldResolveStyle = settings.screenshotCalibrationEnabled
                 || (visibleCandidate != nil && Self.caretMoved(from: lastCaretRect, to: caretRect))
@@ -692,8 +833,8 @@ final class CompletionController {
         latencyTrace.eventDebounceScheduled(nanoseconds: debounceNanoseconds)
         generationTask?.cancel()
         debounceTask?.cancel()
-        generationSerial &+= 1
-        let generationSerial = self.generationSerial
+        provisionalText = nil
+        let generationIdentity = generationGate.begin(contextKey: key)
         let debounceGate = Task {
             try await Task.sleep(nanoseconds: debounceNanoseconds)
             latencyTrace.eventDebounceElapsed()
@@ -706,16 +847,20 @@ final class CompletionController {
                 let start = DispatchTime.now()
                 let candidates = try await engine.completions(for: request) { [weak self] provisional in
                     Task { @MainActor [weak self] in
-                        guard let self, self.generationSerial == generationSerial else { return }
+                        guard let self,
+                              self.canCommitProvisional(generationIdentity, request: request)
+                        else { return }
                         latencyTrace.eventSampling()
                         self.presentProvisional(
                             provisional,
                             request: request,
                             style: style,
-                            latencyTrace: latencyTrace
+                            latencyTrace: latencyTrace,
+                            identity: generationIdentity
                         )
                     }
                 }
+                self.generationGate.closeProvisional(for: generationIdentity)
                 try Task.checkCancellation()
                 let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
                 latencyTrace.eventGenerationEnd(elapsedMs: elapsedMs, candidateCount: candidates.count)
@@ -723,7 +868,17 @@ final class CompletionController {
                 self.telemetry.recordLatency(milliseconds: elapsedMs)
                 try await debounceGate.value
                 try Task.checkCancellation()
-                self.present(candidates, request: request, style: style, latencyTrace: latencyTrace)
+                guard self.canCommitGeneration(generationIdentity, request: request) else {
+                    self.finishLatencyTrace(latencyTrace, outcome: "superseded")
+                    return
+                }
+                self.present(
+                    candidates,
+                    request: request,
+                    style: style,
+                    latencyTrace: latencyTrace,
+                    identity: generationIdentity
+                )
             } catch is CancellationError {
                 debounceGate.cancel()
                 // Superseded by a newer keystroke — leave the current ghost as-is.
@@ -745,7 +900,7 @@ final class CompletionController {
 
         latestSnapshot = snapshot
         latestContext = snapshot.context
-        lastContextKey = Self.contextKey(for: snapshot.context)
+        lastContextKey = Self.contextKey(for: snapshot.context, windowID: snapshot.windowID)
         lastCaretRect = snapshot.caretRect
         let style = lastRenderedStyle ?? FieldFontResolver.currentStyle()
         _ = renderSuggestion(for: snapshot.context, style: style)
@@ -838,7 +993,7 @@ final class CompletionController {
 
         latestSnapshot = snapshot
         latestContext = snapshot.context
-        lastContextKey = Self.contextKey(for: snapshot.context)
+        lastContextKey = Self.contextKey(for: snapshot.context, windowID: snapshot.windowID)
         lastCaretRect = caretRect
         anchorText = text
         anchorContext = snapshot.context
@@ -861,8 +1016,13 @@ final class CompletionController {
         _ candidates: [CompletionCandidate],
         request: CompletionRequest,
         style: ResolvedFieldStyle,
-        latencyTrace: CompletionLatencyTrace?
+        latencyTrace: CompletionLatencyTrace?,
+        identity: GenerationIdentity
     ) {
+        guard canCommitGeneration(identity, request: request) else {
+            finishLatencyTrace(latencyTrace, outcome: "superseded")
+            return
+        }
         latencyTrace?.eventPresentBegin()
         let ctx = PredictionLog.contextTail(request.context.beforeCursor)
         let ranked = candidates.prefix(5)
@@ -884,7 +1044,21 @@ final class CompletionController {
             return
         }
         latencyTrace?.eventFinalCandidate(count: candidates.count)
-        if let reason = filter.suppressionReason(for: best, request: request) {
+        guard let normalized = normalizedCandidate(for: best, request: request) else {
+            telemetry.recordSuppressed(reason: "emptyAfterBoundary")
+            predictionLog.append("PREDICT ctx=\"\(ctx)\" [\(ranked)] → SUPPRESS(emptyAfterBoundary)")
+            appendFullPromptLog(
+                request: request,
+                candidates: candidates,
+                outcome: "suppressed",
+                shownText: nil,
+                suppressionReason: "emptyAfterBoundary"
+            )
+            clearCompletion()
+            finishLatencyTrace(latencyTrace, outcome: "suppressed-empty-after-boundary")
+            return
+        }
+        if let reason = filter.suppressionReason(for: normalized, request: visibleFilterRequest(for: request)) {
             telemetry.recordSuppressed(reason: String(describing: reason))
             log.debug("Suppressed: \(String(describing: reason), privacy: .public)")
             predictionLog.append("PREDICT ctx=\"\(ctx)\" [\(ranked)] → SUPPRESS(\(reason))")
@@ -902,22 +1076,10 @@ final class CompletionController {
 
         // When the prompt was healed (ADR-019), the completion re-emits the already-typed stem
         // (" great today."); strip it back off so only the genuinely new text ("at today.") remains.
-        guard let anchored = anchorText(for: best, request: request, applyingFilter: false) else {
-            telemetry.recordSuppressed(reason: "emptyAfterBoundary")
-            predictionLog.append("PREDICT ctx=\"\(ctx)\" [\(ranked)] → SUPPRESS(emptyAfterBoundary)")
-            appendFullPromptLog(
-                request: request,
-                candidates: candidates,
-                outcome: "suppressed",
-                shownText: nil,
-                suppressionReason: "emptyAfterBoundary"
-            )
-            clearCompletion()
-            finishLatencyTrace(latencyTrace, outcome: "suppressed-empty-after-boundary")
-            return
-        }
+        let anchored = normalized.text
 
         if let provisionalText, !anchored.hasPrefix(provisionalText) {
+            clearCompletion()
             finishLatencyTrace(latencyTrace, outcome: "suppressed-provisional-retraction")
             return
         }
@@ -956,19 +1118,20 @@ final class CompletionController {
         _ candidates: [CompletionCandidate],
         request: CompletionRequest,
         style: ResolvedFieldStyle,
-        latencyTrace: CompletionLatencyTrace?
+        latencyTrace: CompletionLatencyTrace?,
+        identity: GenerationIdentity
     ) {
+        guard canCommitProvisional(identity, request: request) else { return }
         guard let candidate = candidates.first,
-              !candidate.text.isEmpty,
-              filter.suppressionReason(for: candidate, request: request) == nil,
-              provisionalText.map({ candidate.text.hasPrefix($0) && candidate.text.count > $0.count }) ?? true
+              let visible = anchorText(for: candidate, request: request, applyingFilter: true),
+              provisionalText.map({ visible.hasPrefix($0) && visible.count > $0.count }) ?? true
         else { return }
-        provisionalText = candidate.text
+        provisionalText = visible
         latencyTrace?.eventFirstCandidate()
-        anchorText = candidate.text
+        anchorText = visible
         anchorContext = request.context
         latestContext = request.context
-        if renderSuggestion(for: request.context, style: style, clearOnFailure: false) {
+        if renderSuggestion(for: request.context, style: style) {
             latencyTrace?.eventOverlayCommit()
         }
     }
@@ -982,12 +1145,20 @@ final class CompletionController {
     ) {
         guard settings.fullPromptLoggingEnabled else { return }
         let candidateDiagnostics = candidates.enumerated().map { index, candidate in
-            let reason = filter.suppressionReason(for: candidate, request: request)
+            let reason: String?
+            if let normalized = normalizedCandidate(for: candidate, request: request) {
+                reason = filter.suppressionReason(
+                    for: normalized,
+                    request: visibleFilterRequest(for: request)
+                ).map { String(describing: $0) }
+            } else {
+                reason = "emptyAfterBoundary"
+            }
             return FullPromptCandidateDiagnostic(
                 rank: index,
                 text: candidate.text,
                 passesFilter: reason == nil,
-                suppressionReason: reason.map { String(describing: $0) }
+                suppressionReason: reason
             )
         }
         fullPromptLog.append(
@@ -1064,25 +1235,86 @@ final class CompletionController {
         request: CompletionRequest,
         applyingFilter: Bool
     ) -> String? {
-        if applyingFilter, filter.suppressionReason(for: candidate, request: request) != nil {
+        guard let normalized = normalizedCandidate(for: candidate, request: request) else {
             return nil
         }
-
-        let completion = request.requiredPrefixBytes.isEmpty
-            ? candidate.text
-            : MidWordHealing.strip(candidate.text, heal: String(decoding: request.requiredPrefixBytes, as: UTF8.self))
-
-        // Re-align the leading whitespace against the prefix this was generated for (ADR-017 /
-        // CaretBoundary). This reconciled text is the suggestion *anchor*; what is actually shown and
-        // inserted is re-derived from it against the live caret.
-        var anchored = CaretBoundary.reconcile(completion, beforeCursor: request.context.beforeCursor)
-        // Drop trailing whitespace for an end-of-line append: a dangling space renders as a phantom
-        // gap in the ghost text and inserts a stray separator on accept. Mid-line keeps it — there the
-        // trailing space may be the genuine separator before the existing after-cursor text. See ADR-024.
-        if request.context.afterCursor.isEmpty {
-            while let last = anchored.last, last.isWhitespace { anchored.removeLast() }
+        if applyingFilter,
+           filter.suppressionReason(for: normalized, request: visibleFilterRequest(for: request)) != nil {
+            return nil
         }
-        return anchored.isEmpty ? nil : anchored
+        return normalized.text
+    }
+
+    private func normalizedCandidate(
+        for candidate: CompletionCandidate,
+        request: CompletionRequest
+    ) -> CompletionCandidate? {
+        guard let text = Self.visibleText(for: candidate, request: request) else { return nil }
+        return CompletionCandidate(
+            id: candidate.id,
+            text: text,
+            tokenIDs: candidate.tokenIDs,
+            logProbability: candidate.logProbability,
+            displayWidth: text.count,
+            mode: candidate.mode
+        )
+    }
+
+    private func visibleFilterRequest(for request: CompletionRequest) -> CompletionRequest {
+        var copy = request
+        copy.requiredPrefixBytes = []
+        return copy
+    }
+
+    nonisolated static func visibleText(
+        for candidate: CompletionCandidate,
+        request: CompletionRequest
+    ) -> String? {
+        CompletionVisibleText.normalize(candidateText: candidate.text, request: request)
+    }
+
+    private func canCommitProvisional(
+        _ identity: GenerationIdentity,
+        request: CompletionRequest
+    ) -> Bool {
+        guard let latestSnapshot,
+              latestSnapshot.caretRect?.isEmpty == false else {
+            return false
+        }
+        if let frontmost = frontmostBundleIdentifier() {
+            guard frontmost == request.context.target.bundleIdentifier else { return false }
+        }
+        return generationGate.acceptsProvisional(
+            identity,
+            requestContextKey: identity.contextKey,
+            latestContextKey: Self.contextKey(
+                for: latestSnapshot.context,
+                windowID: latestSnapshot.windowID
+            ),
+            hasFocusedSnapshot: true
+        )
+    }
+
+    private func canCommitGeneration(
+        _ identity: GenerationIdentity,
+        request: CompletionRequest
+    ) -> Bool {
+        guard let latestSnapshot,
+              latestSnapshot.caretRect?.isEmpty == false else {
+            return false
+        }
+        if let frontmost = frontmostBundleIdentifier() {
+            guard frontmost == request.context.target.bundleIdentifier else { return false }
+        }
+        return generationGate.acceptsFinal(
+            identity,
+            requestContextKey: identity.contextKey,
+            latestContextKey: Self.contextKey(
+                for: latestSnapshot.context,
+                windowID: latestSnapshot.windowID
+            ),
+            hasFocusedSnapshot: true
+        )
     }
 
     private func makePromotionCache(
@@ -1493,7 +1725,10 @@ final class CompletionController {
         return true
     }
 
-    private func clearCompletion() {
+    private func clearCompletion(invalidateGeneration: Bool = true) {
+        if invalidateGeneration {
+            generationGate.invalidate()
+        }
         presenter.hide()
         visibleCandidate = nil
         anchorText = nil
@@ -1523,6 +1758,7 @@ final class CompletionController {
         generationTask?.cancel()
         warmupTask?.cancel()
         finishActiveLatencyTrace(outcome: "reset")
+        generationGate.invalidate()
         lastContextKey = nil
         lastCaretRect = nil
         frozenSideContext = nil
@@ -1530,7 +1766,7 @@ final class CompletionController {
         if !keepingReuseHistory {
             reuseHistory.removeAll()
         }
-        clearCompletion()
+        clearCompletion(invalidateGeneration: false)
     }
 
     private func preserveDeveloperTuningOverlay(for context: TextFieldContext) -> Bool {
@@ -1630,8 +1866,25 @@ final class CompletionController {
         return normalized.hasPrefix("com.pattonium.keytype")
     }
 
-    private static func contextKey(for context: TextFieldContext) -> String {
-        context.beforeCursor + "\u{1}" + context.afterCursor + "\u{1}" + context.target.bundleIdentifier
+    private static func contextKey(for context: TextFieldContext, windowID: CGWindowID? = nil) -> String {
+        [
+            context.beforeCursor,
+            context.afterCursor,
+            context.selection.selectedText ?? "",
+            context.target.bundleIdentifier,
+            context.target.windowTitle ?? "",
+            context.target.domain ?? "",
+            windowID.map(String.init) ?? "",
+            context.placeholder ?? "",
+            context.labels.joined(separator: "\u{3}"),
+            context.detectedLanguage ?? "",
+            context.typingContext ?? "",
+            context.traits.isSecureTextEntry ? "secure" : "plain",
+            context.traits.isPasswordField ? "password" : "normal",
+            context.traits.isPasswordManagerContext ? "password-manager" : "ordinary",
+            context.traits.isWebField ? "web" : "native",
+            context.traits.isTerminalLike ? "terminal" : "interactive"
+        ].joined(separator: "\u{1}")
     }
 
     static func correctionSuffixWindow(from suffix: String) -> String {

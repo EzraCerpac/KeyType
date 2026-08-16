@@ -87,9 +87,7 @@ public final class ConstrainedGenerationEngine: CompletionGenerating {
             // while transferring only the candidate IDs needed by the sampler. Older runtimes keep
             // the exact vocabulary-wide path.
             let frontierSlices: [RuntimeLogitSlice]
-            let usedSelectiveRuntime: Bool
             if let selectiveRuntime = runtime as? any SelectiveLogitRuntime {
-                usedSelectiveRuntime = true
                 let requests = live.map { branch in
                     if branch.remainingPrefix.isEmpty {
                         return RuntimeLogitRequest(selection: .rawTop(
@@ -106,7 +104,6 @@ public final class ConstrainedGenerationEngine: CompletionGenerating {
                     requests: requests
                 )
             } else {
-                usedSelectiveRuntime = false
                 let logits = try await runtime.anchoredLogitsBatch(
                     anchor: basePrompt,
                     suffixes: live.map(\.tokenIDs)
@@ -142,7 +139,7 @@ public final class ConstrainedGenerationEngine: CompletionGenerating {
                     // admissible tokens aren't masked out and the branch can't silently collapse to
                     // `noCandidate` (ADR-025).
                     constrained: !branch.remainingPrefix.isEmpty,
-                    preselected: usedSelectiveRuntime,
+                    preselected: !slice.representedCompleteCandidateSet,
                     isAdmissible: { self.tokenAllowed($0, afterRequiredPrefix: branch.remainingPrefix) }
                 )
 
@@ -275,15 +272,20 @@ public final class ConstrainedGenerationEngine: CompletionGenerating {
         _ common: String,
         branches: [GenerationBranch]
     ) -> String {
+        completeWordPrefix(common, allBranchesComplete: branches.allSatisfy {
+            $0.text == common && $0.isCompleteAndValid
+        })
+    }
+
+    static func completeWordPrefix(_ common: String, allBranchesComplete: Bool) -> String {
         let chars = Array(common)
         guard let boundary = chars.indices.reversed().first(where: {
             chars[$0].isWhitespace || chars[$0].isPunctuation
         }) else {
-            return branches.allSatisfy { $0.text == common && $0.isCompleteAndValid } ? common : ""
+            return allBranchesComplete ? common : ""
         }
         let prefix = String(chars.prefix(boundary + 1))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return prefix.isEmpty ? "" : prefix
+        return prefix.allSatisfy(\.isWhitespace) ? "" : prefix
     }
 
     /// Minimum grapheme length a salvaged (truncated) middle must have to be worth showing. Mirrors

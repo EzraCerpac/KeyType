@@ -17,6 +17,13 @@ public struct BenchmarkModelInfo: Codable, Equatable {
     public var modelRevision: String?
     public var tokenizerDigest: String?
     public var artifactSHA256: String?
+    public var maxPromptTokens: Int?
+    public var provenanceVerified: Bool
+    public var prewarm: Bool?
+    public var decodingConfiguration: String?
+    public var datasetIdentity: String?
+    public var sourceRevision: String?
+    public var environment: [String: String]?
 
     public init(
         identifier: String,
@@ -28,7 +35,14 @@ public struct BenchmarkModelInfo: Codable, Equatable {
         runtimeVariant: String? = nil,
         modelRevision: String? = nil,
         tokenizerDigest: String? = nil,
-        artifactSHA256: String? = nil
+        artifactSHA256: String? = nil,
+        maxPromptTokens: Int? = nil,
+        provenanceVerified: Bool = false,
+        prewarm: Bool? = nil,
+        decodingConfiguration: String? = nil,
+        datasetIdentity: String? = nil,
+        sourceRevision: String? = nil,
+        environment: [String: String]? = nil
     ) {
         self.identifier = identifier
         self.filename = filename
@@ -40,6 +54,41 @@ public struct BenchmarkModelInfo: Codable, Equatable {
         self.modelRevision = modelRevision
         self.tokenizerDigest = tokenizerDigest
         self.artifactSHA256 = artifactSHA256
+        self.maxPromptTokens = maxPromptTokens
+        self.provenanceVerified = provenanceVerified
+        self.prewarm = prewarm
+        self.decodingConfiguration = decodingConfiguration
+        self.datasetIdentity = datasetIdentity
+        self.sourceRevision = sourceRevision
+        self.environment = environment
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case identifier, filename, path, family, quantization, backend, runtimeVariant
+        case modelRevision, tokenizerDigest, artifactSHA256, maxPromptTokens
+        case provenanceVerified, prewarm, decodingConfiguration, datasetIdentity
+        case sourceRevision, environment
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        identifier = try values.decode(String.self, forKey: .identifier)
+        filename = try values.decode(String.self, forKey: .filename)
+        path = try values.decodeIfPresent(String.self, forKey: .path)
+        family = try values.decodeIfPresent(String.self, forKey: .family)
+        quantization = try values.decodeIfPresent(String.self, forKey: .quantization)
+        backend = try values.decodeIfPresent(String.self, forKey: .backend)
+        runtimeVariant = try values.decodeIfPresent(String.self, forKey: .runtimeVariant)
+        modelRevision = try values.decodeIfPresent(String.self, forKey: .modelRevision)
+        tokenizerDigest = try values.decodeIfPresent(String.self, forKey: .tokenizerDigest)
+        artifactSHA256 = try values.decodeIfPresent(String.self, forKey: .artifactSHA256)
+        maxPromptTokens = try values.decodeIfPresent(Int.self, forKey: .maxPromptTokens)
+        provenanceVerified = try values.decodeIfPresent(Bool.self, forKey: .provenanceVerified) ?? false
+        prewarm = try values.decodeIfPresent(Bool.self, forKey: .prewarm)
+        decodingConfiguration = try values.decodeIfPresent(String.self, forKey: .decodingConfiguration)
+        datasetIdentity = try values.decodeIfPresent(String.self, forKey: .datasetIdentity)
+        sourceRevision = try values.decodeIfPresent(String.self, forKey: .sourceRevision)
+        environment = try values.decodeIfPresent([String: String].self, forKey: .environment)
     }
 }
 
@@ -71,6 +120,13 @@ public struct BenchmarkRowResult: Codable, Equatable {
     public var modelRevision: String?
     public var tokenizerDigest: String?
     public var artifactSHA256: String?
+    public var maxPromptTokens: Int?
+    public var provenanceVerified: Bool
+    public var prewarm: Bool?
+    public var decodingConfiguration: String?
+    public var datasetIdentity: String?
+    public var sourceRevision: String?
+    public var environment: [String: String]?
     public var promptTokenCount: Int
     public var candidateCount: Int
     public var topCandidateText: String?
@@ -138,6 +194,13 @@ public struct BenchmarkRowResult: Codable, Equatable {
         self.modelRevision = modelInfo.modelRevision
         self.tokenizerDigest = modelInfo.tokenizerDigest
         self.artifactSHA256 = modelInfo.artifactSHA256
+        self.maxPromptTokens = modelInfo.maxPromptTokens
+        self.provenanceVerified = modelInfo.provenanceVerified
+        self.prewarm = modelInfo.prewarm
+        self.decodingConfiguration = modelInfo.decodingConfiguration
+        self.datasetIdentity = modelInfo.datasetIdentity
+        self.sourceRevision = modelInfo.sourceRevision
+        self.environment = modelInfo.environment
         self.promptTokenCount = promptTokenCount
         self.candidateCount = candidateCount
         self.topCandidateText = topCandidateText
@@ -160,6 +223,71 @@ public struct BenchmarkRowResult: Codable, Equatable {
         self.frontierHitCount = runtimeMetrics?.frontierHitCount
         self.fallbackCount = runtimeMetrics?.fallbackCount
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, caseID, split, sourceGroup, suites, tags, expectedKind, outcome
+        case scoreContribution, modelIdentifier, modelFilename, modelPath, modelFamily
+        case quantization, backend, runtimeVariant, modelRevision, tokenizerDigest
+        case artifactSHA256, maxPromptTokens, provenanceVerified, prewarm
+        case decodingConfiguration, datasetIdentity, sourceRevision, environment
+        case promptTokenCount, candidateCount, topCandidateText, topCandidateLogProbability
+        case topCandidateTokenCount, topCandidateMeanLogProbability, topKCandidateTexts
+        case shownText, suppressionReason, generationAttempted, promptBuildMs, generationMs
+        case totalMs, modelForwardCalls, anchorTokenPositions, branchTokenPositions
+        case cacheDeepCopies, materializedLogitValues, materializedLogitBytes, frontierHitCount
+        case fallbackCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try values.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        caseID = try values.decode(String.self, forKey: .caseID)
+        split = try values.decode(BenchmarkSplit.self, forKey: .split)
+        sourceGroup = try values.decode(String.self, forKey: .sourceGroup)
+        suites = try values.decode([BenchmarkSuite].self, forKey: .suites)
+        tags = try values.decode([String].self, forKey: .tags)
+        expectedKind = try values.decode(BenchmarkExpectedKind.self, forKey: .expectedKind)
+        outcome = try values.decode(BenchmarkCompletionOutcome.self, forKey: .outcome)
+        scoreContribution = try values.decode(Double.self, forKey: .scoreContribution)
+        modelIdentifier = try values.decode(String.self, forKey: .modelIdentifier)
+        modelFilename = try values.decode(String.self, forKey: .modelFilename)
+        modelPath = try values.decodeIfPresent(String.self, forKey: .modelPath)
+        modelFamily = try values.decodeIfPresent(String.self, forKey: .modelFamily)
+        quantization = try values.decodeIfPresent(String.self, forKey: .quantization)
+        backend = try values.decodeIfPresent(String.self, forKey: .backend)
+        runtimeVariant = try values.decodeIfPresent(String.self, forKey: .runtimeVariant)
+        modelRevision = try values.decodeIfPresent(String.self, forKey: .modelRevision)
+        tokenizerDigest = try values.decodeIfPresent(String.self, forKey: .tokenizerDigest)
+        artifactSHA256 = try values.decodeIfPresent(String.self, forKey: .artifactSHA256)
+        maxPromptTokens = try values.decodeIfPresent(Int.self, forKey: .maxPromptTokens)
+        provenanceVerified = try values.decodeIfPresent(Bool.self, forKey: .provenanceVerified) ?? false
+        prewarm = try values.decodeIfPresent(Bool.self, forKey: .prewarm)
+        decodingConfiguration = try values.decodeIfPresent(String.self, forKey: .decodingConfiguration)
+        datasetIdentity = try values.decodeIfPresent(String.self, forKey: .datasetIdentity)
+        sourceRevision = try values.decodeIfPresent(String.self, forKey: .sourceRevision)
+        environment = try values.decodeIfPresent([String: String].self, forKey: .environment)
+        promptTokenCount = try values.decode(Int.self, forKey: .promptTokenCount)
+        candidateCount = try values.decode(Int.self, forKey: .candidateCount)
+        topCandidateText = try values.decodeIfPresent(String.self, forKey: .topCandidateText)
+        topCandidateLogProbability = try values.decodeIfPresent(Double.self, forKey: .topCandidateLogProbability)
+        topCandidateTokenCount = try values.decodeIfPresent(Int.self, forKey: .topCandidateTokenCount)
+        topCandidateMeanLogProbability = try values.decodeIfPresent(Double.self, forKey: .topCandidateMeanLogProbability)
+        topKCandidateTexts = try values.decode([String].self, forKey: .topKCandidateTexts)
+        shownText = try values.decodeIfPresent(String.self, forKey: .shownText)
+        suppressionReason = try values.decodeIfPresent(String.self, forKey: .suppressionReason)
+        generationAttempted = try values.decode(Bool.self, forKey: .generationAttempted)
+        promptBuildMs = try values.decode(Double.self, forKey: .promptBuildMs)
+        generationMs = try values.decode(Double.self, forKey: .generationMs)
+        totalMs = try values.decode(Double.self, forKey: .totalMs)
+        modelForwardCalls = try values.decodeIfPresent(Int.self, forKey: .modelForwardCalls)
+        anchorTokenPositions = try values.decodeIfPresent(Int.self, forKey: .anchorTokenPositions)
+        branchTokenPositions = try values.decodeIfPresent(Int.self, forKey: .branchTokenPositions)
+        cacheDeepCopies = try values.decodeIfPresent(Int.self, forKey: .cacheDeepCopies)
+        materializedLogitValues = try values.decodeIfPresent(Int.self, forKey: .materializedLogitValues)
+        materializedLogitBytes = try values.decodeIfPresent(Int.self, forKey: .materializedLogitBytes)
+        frontierHitCount = try values.decodeIfPresent(Int.self, forKey: .frontierHitCount)
+        fallbackCount = try values.decodeIfPresent(Int.self, forKey: .fallbackCount)
+    }
 }
 
 public final class ProductionCompletionEvaluator {
@@ -179,7 +307,8 @@ public final class ProductionCompletionEvaluator {
         compatibilityStore: AppCompatibilityStore = AppCompatibilityStore(),
         decodingConfiguration: DecodingConfiguration = DecodingConfiguration(enableFillInMiddle: true),
         defaultMaxCompletionTokens: Int = 4,
-        defaultMaxDisplayWidth: Int = 80
+        defaultMaxDisplayWidth: Int = 80,
+        maxPromptTokens: Int? = nil
     ) {
         self.runtime = runtime
         self.compatibilityStore = compatibilityStore
@@ -191,7 +320,8 @@ public final class ProductionCompletionEvaluator {
         )
         self.filter = DefaultCandidateFilter(compatibilityStore: compatibilityStore)
         self.promptBuilder = PromptBuilder(
-            tokenCounter: TokenizerPromptTokenCounter(tokenizer: runtime.tokenizer)
+            tokenCounter: TokenizerPromptTokenCounter(tokenizer: runtime.tokenizer),
+            maxPromptTokens: maxPromptTokens ?? modelInfo.maxPromptTokens ?? PromptBuilder.defaultMaxPromptTokens
         )
         self.modelInfo = modelInfo
         self.defaultMaxCompletionTokens = defaultMaxCompletionTokens
@@ -308,10 +438,22 @@ public final class ProductionCompletionEvaluator {
         let top = candidates.first
         let visible: VisibleSuggestion
         if let best = top {
-            if let reason = filter.suppressionReason(for: best, request: request) {
-                visible = VisibleSuggestion(shownText: nil, suppressionReason: String(describing: reason))
-            } else if let shown = Self.visibleText(for: best, request: request) {
-                visible = VisibleSuggestion(shownText: shown, suppressionReason: nil)
+            if let shown = CompletionVisibleText.normalize(candidateText: best.text, request: request) {
+                let normalized = CompletionCandidate(
+                    id: best.id,
+                    text: shown,
+                    tokenIDs: best.tokenIDs,
+                    logProbability: best.logProbability,
+                    displayWidth: shown.count,
+                    mode: best.mode
+                )
+                var visibleRequest = request
+                visibleRequest.requiredPrefixBytes = []
+                if let reason = filter.suppressionReason(for: normalized, request: visibleRequest) {
+                    visible = VisibleSuggestion(shownText: nil, suppressionReason: String(describing: reason))
+                } else {
+                    visible = VisibleSuggestion(shownText: shown, suppressionReason: nil)
+                }
             } else {
                 visible = VisibleSuggestion(shownText: nil, suppressionReason: "emptyAfterBoundary")
             }
@@ -369,21 +511,6 @@ public final class ProductionCompletionEvaluator {
         return nil
     }
 
-    private static func visibleText(for candidate: CompletionCandidate, request: CompletionRequest) -> String? {
-        let completion = request.requiredPrefixBytes.isEmpty
-            ? candidate.text
-            : MidWordHealing.strip(
-                candidate.text,
-                heal: String(decoding: request.requiredPrefixBytes, as: UTF8.self)
-            )
-        var anchored = CaretBoundary.reconcile(completion, beforeCursor: request.context.beforeCursor)
-        if request.context.afterCursor.isEmpty {
-            while let last = anchored.last, last.isWhitespace {
-                anchored.removeLast()
-            }
-        }
-        return anchored.isEmpty ? nil : anchored
-    }
 }
 
 private func elapsedMilliseconds(since start: DispatchTime) -> Double {

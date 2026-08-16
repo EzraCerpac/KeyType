@@ -73,6 +73,10 @@ final class ModelSetupCoordinator {
     private var mlxPreparationQueueTask: Task<Void, Never>?
     private var mlxPreparationTasks: [String: Task<Void, Never>] = [:]
     private var mlxSelectionWhenReady: Set<String> = []
+    /// The app delegate reloads the engine from `onModelReady`. Keep this idempotent when onboarding
+    /// selects an installed bundle that refresh already validated: selection must not start another
+    /// preflight or send a second reload signal for the same model.
+    private var lastNotifiedMLXModelID: String?
 
     init() {
         downloads.onGGUFInstalled = { [weak self] model in
@@ -125,10 +129,30 @@ final class ModelSetupCoordinator {
 
     func beginSetup(for model: SupportedMLXModel) {
         if mlxDownloads.isInstalled(model) {
-            enqueueMLXPreparation(model)
+            selectModel(model)
         } else {
             clearFailedPreparationState(for: model)
             mlxDownloads.download(model)
+        }
+    }
+
+    /// Select an MLX model without repeating validation when it is already ready.
+    ///
+    /// This is used by onboarding after it persists an automatically selected installed bundle.
+    /// A ready bundle only needs the existing readiness callback so the app can reload once; an
+    /// unvalidated installed bundle is queued with selection intent and validated exactly once.
+    func selectModel(_ model: SupportedMLXModel) {
+        // Keep retrying the same installed model useful after a transient loader/profile failure.
+        // The bundle manager still owns integrity failures (those bundles are discarded by the
+        // preparation path), while a temporary runtime error can be retried without downloading
+        // the model again.
+        if case .failed = mlxPreparationStates[model.id] {
+            mlxPreparationStates[model.id] = nil
+        }
+        if isFullyInstalled(model) {
+            notifyMLXModelReadyIfNeeded(model.id)
+        } else {
+            enqueueMLXPreparation(model)
         }
     }
 
@@ -138,21 +162,21 @@ final class ModelSetupCoordinator {
     }
 
     func cancel(_ model: SupportedMLXModel) {
-        mlxDownloads.cancel(model)
-        mlxPreparationTasks[model.id]?.cancel()
-        mlxPreparationQueue.removeAll { $0.model.id == model.id }
-        mlxSelectionWhenReady.remove(model.id)
-        mlxPreparationStates[model.id] = nil
-        stopPreparationQueueIfIdle()
+        clearMLXPreparation(model)
     }
 
     func delete(_ model: SupportedMLXModel) {
+        clearMLXPreparation(model)
+        mlxDownloads.delete(model)
+    }
+
+    private func clearMLXPreparation(_ model: SupportedMLXModel) {
         mlxDownloads.cancel(model)
         mlxPreparationTasks[model.id]?.cancel()
         mlxPreparationQueue.removeAll { $0.model.id == model.id }
         mlxSelectionWhenReady.remove(model.id)
+        if lastNotifiedMLXModelID == model.id { lastNotifiedMLXModelID = nil }
         mlxPreparationStates[model.id] = nil
-        mlxDownloads.delete(model)
         stopPreparationQueueIfIdle()
     }
 
@@ -213,6 +237,10 @@ final class ModelSetupCoordinator {
             if selectWhenReady { mlxSelectionWhenReady.insert(model.id) }
             return
         }
+        if case .ready = mlxPreparationStates[model.id] {
+            if selectWhenReady { notifyMLXModelReadyIfNeeded(model.id) }
+            return
+        }
         guard mlxPreparationQueue.enqueue(.init(model: model, selectWhenReady: selectWhenReady)) else { return }
         mlxPreparationStates[model.id] = .preparingProfile
         startPreparationQueueIfNeeded()
@@ -250,7 +278,7 @@ final class ModelSetupCoordinator {
             guard mlxPreparationStates[model.id] != nil else { return }
             mlxPreparationStates[model.id] = .ready
             if request.selectWhenReady || mlxSelectionWhenReady.contains(model.id) {
-                onModelReady?(model.id)
+                notifyMLXModelReadyIfNeeded(model.id)
             }
         } catch is CancellationError {
             if mlxPreparationStates[model.id] != nil {
@@ -276,6 +304,12 @@ final class ModelSetupCoordinator {
         }
     }
 
+    private func notifyMLXModelReadyIfNeeded(_ modelID: String) {
+        guard lastNotifiedMLXModelID != modelID else { return }
+        lastNotifiedMLXModelID = modelID
+        onModelReady?(modelID)
+    }
+
     private func stopPreparationQueueIfIdle() {
         guard mlxPreparationQueue.isEmpty, mlxPreparationTasks.isEmpty else { return }
         mlxPreparationQueueTask?.cancel()
@@ -283,8 +317,7 @@ final class ModelSetupCoordinator {
     }
 
     private func shouldDiscardBundle(after error: Error) -> Bool {
-        error is ModelBundleValidator.ValidationError
-            || error is ModelFileValidator.ValidationError
+        MLXModelPreflight.isDeterministicArtifactFailure(error)
     }
 
     private func setupState(_ state: ModelDownloadState) -> SetupState {

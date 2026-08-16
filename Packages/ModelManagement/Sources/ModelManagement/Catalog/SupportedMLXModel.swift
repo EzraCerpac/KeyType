@@ -54,6 +54,41 @@ public struct ModelTuningPreset: Equatable, Sendable {
     }
 }
 
+/// Provenance required before an MLX bundle may be recommended automatically.
+///
+/// A model-card name or a conversion repository is not proof that the weights are a
+/// base checkpoint. Keep that proof explicit in the catalog so a post-trained bundle
+/// cannot accidentally become the onboarding default.
+public enum MLXModelProvenance: Equatable, Sendable {
+    case baseModel(sourceRepository: String)
+    case postTrained(sourceRepository: String, reason: String)
+    case unknown
+
+    public var isBaseModel: Bool {
+        if case .baseModel = self { return true }
+        return false
+    }
+
+    public var sourceRepository: String? {
+        switch self {
+        case let .baseModel(repository), let .postTrained(repository, _):
+            return repository
+        case .unknown:
+            return nil
+        }
+    }
+}
+
+/// Capability classification used by model management to choose safe production
+/// runtime options without making the MLX runtime's global defaults aggressive.
+public enum MLXRuntimeCapability: String, Codable, Equatable, Sendable {
+    /// Current Qwen 3.5 bundles expose a hybrid cache. Packed-row batching is not
+    /// safe for these bundles, and selective logits currently has no proven benefit.
+    case hybridCacheSequential
+    /// Reserved for a catalog entry with an independently verified KV-cache batch path.
+    case kvCacheBatching
+}
+
 public struct SupportedMLXModel: Identifiable, Equatable, Sendable {
     public let id: String
     public let displayName: String
@@ -65,11 +100,13 @@ public struct SupportedMLXModel: Identifiable, Equatable, Sendable {
     public let immutableRevision: String
     /// The Qwen model card named by the MLX conversion's own model card.
     public let sourceModelRepository: String
+    public let provenance: MLXModelProvenance
     public let requiredFiles: [VerifiedModelBundleFile]
     public let expectedTokenizerDigest: String
     public let tokenizerFamily: String
     public let quantization: String
     public let tuningPreset: ModelTuningPreset
+    public let runtimeCapability: MLXRuntimeCapability
     public let validationVersion: Int
 
     public init(
@@ -82,11 +119,13 @@ public struct SupportedMLXModel: Identifiable, Equatable, Sendable {
         sourceRepository: String,
         immutableRevision: String,
         sourceModelRepository: String,
+        provenance: MLXModelProvenance = .unknown,
         requiredFiles: [VerifiedModelBundleFile],
         expectedTokenizerDigest: String,
         tokenizerFamily: String,
         quantization: String,
         tuningPreset: ModelTuningPreset,
+        runtimeCapability: MLXRuntimeCapability = .hybridCacheSequential,
         validationVersion: Int
     ) {
         self.id = id
@@ -98,13 +137,17 @@ public struct SupportedMLXModel: Identifiable, Equatable, Sendable {
         self.sourceRepository = sourceRepository
         self.immutableRevision = immutableRevision
         self.sourceModelRepository = sourceModelRepository
+        self.provenance = provenance
         self.requiredFiles = requiredFiles
         self.expectedTokenizerDigest = expectedTokenizerDigest.lowercased()
         self.tokenizerFamily = tokenizerFamily
         self.quantization = quantization
         self.tuningPreset = tuningPreset
+        self.runtimeCapability = runtimeCapability
         self.validationVersion = validationVersion
     }
+
+    public var isBaseModel: Bool { provenance.isBaseModel }
 
     public var directoryURL: URL? {
         try? ModelContainer.mlxModelDirectoryURL(identifier: id)

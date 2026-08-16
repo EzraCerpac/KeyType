@@ -1,12 +1,14 @@
 import AppCompatibility
 import ArgumentParser
 import ConstrainedGeneration
+import CryptoKit
 import KeyTypeBench
 import Foundation
 import LlamaModelRuntime
 import MLXModelRuntime
 import ModelManagement
 import ModelRuntime
+import Prompting
 import TokenProfiles
 
 @main
@@ -57,7 +59,7 @@ struct Compare: ParsableCommand {
         let outputURL = URL(fileURLWithPath: output.expandingTilde(), relativeTo: cwd).standardizedFileURL
         let reference = try loadRows(at: referenceURL)
         let candidate = try loadRows(at: candidateURL)
-        let report = BenchmarkDifferential.compare(
+        let report = try BenchmarkDifferential.compare(
             reference: reference,
             candidate: candidate,
             referenceVariant: referenceVariant,
@@ -103,11 +105,14 @@ struct Run: AsyncParsableCommand {
     @Option(name: .customLong("mlx-model-dir"), help: "Local MLX safetensor model directory. Use instead of --model.")
     var mlxModelDirectory: String?
 
+    @Option(name: .long, help: "Catalog ID for --mlx-model-dir when its directory name is not the pinned catalog ID.")
+    var catalogModelID: String?
+
     @Option(name: .long, help: "MLX frontier strategy: reference, incremental, or batched.")
-    var mlxFrontierStrategy: MLXFrontierStrategy = .batched
+    var mlxFrontierStrategy: MLXFrontierStrategy = .incremental
 
     @Option(name: .long, help: "MLX logit transfer: full or selective.")
-    var mlxLogitMaterialization: MLXLogitMaterializationStrategy = .selective
+    var mlxLogitMaterialization: MLXLogitMaterializationStrategy = .full
 
     @Flag(name: .long, help: "Warm MLX kernels before evaluating rows.")
     var mlxPrewarm: Bool = false
@@ -193,8 +198,31 @@ struct Run: AsyncParsableCommand {
             let tagMessage = tags.isEmpty ? "" : " and tags \(tags.map { "'\($0)'" }.joined(separator: ", "))"
             throw ValidationError("Loaded dataset files, but no rows matched suite '\(suite.rawValue)'\(splitMessage)\(tagMessage).")
         }
+        let duplicateCaseIDs = Dictionary(grouping: cases, by: \.id)
+            .filter { $0.value.count > 1 }
+            .map(\.key)
+            .sorted()
+        guard duplicateCaseIDs.isEmpty else {
+            throw ValidationError("Dataset contains duplicate case IDs: \(duplicateCaseIDs.joined(separator: ", ")).")
+        }
 
         var allRows: [BenchmarkRowResult] = []
+        let datasetIdentity = Self.datasetIdentity(for: cases)
+        let sourceRevision = Self.sourceRevision(in: cwd)
+        let environment = [
+            "os": ProcessInfo.processInfo.operatingSystemVersionString,
+            "swift": ProcessInfo.processInfo.environment["SWIFT_VERSION"] ?? "unknown"
+        ]
+        let decodingConfiguration = DecodingConfiguration(
+            branchWidth: branchWidth,
+            maxCandidates: maxCandidates,
+            enableFillInMiddle: true,
+            fimMaxPrefixTokens: fimMaxPrefixTokens,
+            fimMaxSuffixTokens: fimMaxSuffixTokens,
+            suffixRerankTokenCount: suffixRerankTokenCount,
+            suffixRerankWeight: suffixRerankWeight
+        )
+        let decodingDescriptor = Self.decodingDescriptor(decodingConfiguration)
 
         if let mlxModelDirectory {
             guard modelPaths.isEmpty else {
@@ -204,17 +232,22 @@ struct Run: AsyncParsableCommand {
                 fileURLWithPath: mlxModelDirectory.expandingTilde(),
                 relativeTo: cwd
             ).standardizedFileURL
+            let resolvedCatalogID = catalogModelID ?? directoryURL.lastPathComponent
+            let catalogModel = MLXModelCatalog.model(id: resolvedCatalogID)
+            if catalogModelID != nil, catalogModel == nil {
+                throw ValidationError("Unknown MLX catalog model ID: \(resolvedCatalogID)")
+            }
             let options = MLXRuntimeOptions(
                 frontierStrategy: mlxFrontierStrategy,
                 logitMaterialization: mlxLogitMaterialization
             )
             let runtime = try await MLXModelLoader.load(
                 modelDirectory: directoryURL,
-                family: nil,
+                family: catalogModel?.tokenizerFamily,
                 prewarm: mlxPrewarm,
                 options: options
             )
-            let family = ModelFamilyResolver.family(
+            let family = catalogModel?.tokenizerFamily ?? ModelFamilyResolver.family(
                 forFilename: directoryURL.lastPathComponent,
                 vocabSize: runtime.metadata.vocabularySize
             )
@@ -233,8 +266,25 @@ struct Run: AsyncParsableCommand {
                 tokenizerBytes: { try runtime.tokenizer.rawBytes(for: $0) },
                 expectedModelFamily: family
             )
-            let catalogModel = MLXModelCatalog.model(id: directoryURL.lastPathComponent)
-            let weightsSHA = catalogModel?.requiredFiles.first(where: { $0.relativePath == "model.safetensors" })?.sha256
+            let actualTokenizerDigest = try runtime.mlxTokenizer.tokenizerDigest().hex
+            let weightsURL = directoryURL.appendingPathComponent("model.safetensors")
+            let provenanceVerified: Bool
+            let artifactSHA: String?
+            if let catalogModel {
+                // Preflight owns the expensive digest. Reuse the pinned digest in benchmark
+                // metadata instead of hashing the same multi-gigabyte file a second time.
+                _ = try ModelBundleValidator.validateForPreflight(directory: directoryURL, manifest: catalogModel)
+                guard actualTokenizerDigest == catalogModel.expectedTokenizerDigest else {
+                    throw ValidationError("MLX tokenizer digest does not match catalog for \(catalogModel.id).")
+                }
+                provenanceVerified = true
+                artifactSHA = catalogModel.requiredFiles.first(where: { $0.relativePath == weightsURL.lastPathComponent })?.sha256
+            } else {
+                provenanceVerified = false
+                artifactSHA = FileManager.default.fileExists(atPath: weightsURL.path)
+                    ? try ModelFileValidator.sha256Hex(of: weightsURL)
+                    : nil
+            }
             let info = BenchmarkModelInfo(
                 identifier: directoryURL.lastPathComponent,
                 filename: directoryURL.lastPathComponent,
@@ -243,26 +293,26 @@ struct Run: AsyncParsableCommand {
                 quantization: "MLX",
                 backend: "MLX",
                 runtimeVariant: "\(mlxFrontierStrategy.rawValue)+\(mlxLogitMaterialization.rawValue)",
-                modelRevision: catalogModel?.immutableRevision,
-                tokenizerDigest: catalogModel?.expectedTokenizerDigest,
-                artifactSHA256: weightsSHA
+                modelRevision: provenanceVerified ? catalogModel?.immutableRevision : nil,
+                tokenizerDigest: actualTokenizerDigest,
+                artifactSHA256: artifactSHA,
+                maxPromptTokens: catalogModel?.tuningPreset.maxPromptTokens,
+                provenanceVerified: provenanceVerified,
+                prewarm: mlxPrewarm,
+                decodingConfiguration: decodingDescriptor,
+                datasetIdentity: datasetIdentity,
+                sourceRevision: sourceRevision,
+                environment: environment
             )
             let evaluator = ProductionCompletionEvaluator(
                 runtime: runtime,
                 profile: acpf,
                 modelInfo: info,
                 compatibilityStore: makeCompatibilityStore(for: cases),
-                decodingConfiguration: DecodingConfiguration(
-                    branchWidth: branchWidth,
-                    maxCandidates: maxCandidates,
-                    enableFillInMiddle: true,
-                    fimMaxPrefixTokens: fimMaxPrefixTokens,
-                    fimMaxSuffixTokens: fimMaxSuffixTokens,
-                    suffixRerankTokenCount: suffixRerankTokenCount,
-                    suffixRerankWeight: suffixRerankWeight
-                ),
+                decodingConfiguration: decodingConfiguration,
                 defaultMaxCompletionTokens: maxCompletionTokens,
-                defaultMaxDisplayWidth: maxDisplayWidth
+                defaultMaxDisplayWidth: maxDisplayWidth,
+                maxPromptTokens: catalogModel?.tuningPreset.maxPromptTokens
             )
             do {
                 for benchmarkCase in cases {
@@ -316,7 +366,14 @@ struct Run: AsyncParsableCommand {
                 runtimeVariant: "reference+full",
                 modelRevision: nil,
                 tokenizerDigest: nil,
-                artifactSHA256: nil
+                artifactSHA256: try? ModelFileValidator.sha256Hex(of: modelURL),
+                maxPromptTokens: PromptBuilder.defaultMaxPromptTokens,
+                provenanceVerified: false,
+                prewarm: nil,
+                decodingConfiguration: decodingDescriptor,
+                datasetIdentity: datasetIdentity,
+                sourceRevision: sourceRevision,
+                environment: environment
             )
             let compatibilityStore = makeCompatibilityStore(for: cases)
             let decodingConfiguration = DecodingConfiguration(
@@ -335,7 +392,8 @@ struct Run: AsyncParsableCommand {
                 compatibilityStore: compatibilityStore,
                 decodingConfiguration: decodingConfiguration,
                 defaultMaxCompletionTokens: maxCompletionTokens,
-                defaultMaxDisplayWidth: maxDisplayWidth
+                defaultMaxDisplayWidth: maxDisplayWidth,
+                maxPromptTokens: PromptBuilder.defaultMaxPromptTokens
             )
 
             do {
@@ -378,6 +436,56 @@ struct Run: AsyncParsableCommand {
         return modelPaths.map {
             URL(fileURLWithPath: $0.expandingTilde(), relativeTo: cwd).standardizedFileURL
         }
+    }
+
+    private static func decodingDescriptor(_ configuration: DecodingConfiguration) -> String {
+        [
+            "topK=\(configuration.topK)",
+            "topP=\(configuration.topP)",
+            "temperature=\(configuration.temperature)",
+            "branchWidth=\(configuration.branchWidth)",
+            "relativeCutoff=\(configuration.relativeCutoff)",
+            "minBranchProbability=\(configuration.minBranchProbability)",
+            "maxCandidates=\(configuration.maxCandidates)",
+            "fim=\(configuration.enableFillInMiddle)",
+            "fimPrefix=\(configuration.fimMaxPrefixTokens)",
+            "fimSuffix=\(configuration.fimMaxSuffixTokens)",
+            "rerankTokens=\(configuration.suffixRerankTokenCount)",
+            "rerankWeight=\(configuration.suffixRerankWeight)"
+        ].joined(separator: ";")
+    }
+
+    private static func datasetIdentity(for cases: [KeyTypeBenchCase]) -> String {
+        let sortedCases = cases.sorted { $0.id < $1.id }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(sortedCases)) ?? Data(sortedCases.map(\.id).joined(separator: "\n").utf8)
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func sourceRevision(in cwd: URL) -> String? {
+        if let explicit = ProcessInfo.processInfo.environment["KEYTYPE_SOURCE_REVISION"], !explicit.isEmpty {
+            return explicit
+        }
+        guard let head = gitOutput(["rev-parse", "HEAD"], in: cwd) else { return nil }
+        let status = gitOutput(["status", "--porcelain", "--untracked-files=normal"], in: cwd) ?? ""
+        return status.isEmpty ? head : "\(head)+dirty"
+    }
+
+    private static func gitOutput(_ arguments: [String], in cwd: URL) -> String? {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["-C", cwd.path] + arguments
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        return String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func resolveProfileURL(family: String, cwd: URL) throws -> URL {

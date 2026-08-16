@@ -5,6 +5,7 @@ final class MLXProfileBuildCommandTests: XCTestCase {
     func testExplicitOutputIsUsedWithoutTouchingTheFilesystem() throws {
         let command = try MLXProfileBuildCommand.parse([
             "--model-directory", "/tmp/model",
+            "--family", "qwen3-mlx-test",
             "--output", "/tmp/keytype-profile.acpf",
         ])
 
@@ -12,9 +13,16 @@ final class MLXProfileBuildCommandTests: XCTestCase {
     }
 
     func testDefaultsKeepWritesEnabledAndRefuseReplacement() throws {
-        let command = try MLXProfileBuildCommand.parse(["--model-directory", "/tmp/model"])
+        let command = try MLXProfileBuildCommand.parse([
+            "--model-directory", "/tmp/model",
+            "--family", "qwen3-mlx-test",
+        ])
 
         XCTAssertFalse(command.dryRun)
         XCTAssertFalse(command.force)
+    }
+
+    func testFamilyIsRequiredToPreventCrossBackendProfileCollision() {
+        XCTAssertThrowsError(try MLXProfileBuildCommand.parse(["--model-directory", "/tmp/model"]))
     }
 }

@@ -43,9 +43,28 @@ public enum MLXModelPreflight {
         directory: URL? = nil
     ) async throws -> PreparedMLXModel {
         let directory = try directory ?? ModelContainer.mlxModelDirectoryURL(identifier: model.id)
-        try ModelBundleValidator.validate(directory: directory, manifest: model)
+        // The receipt is only a fast path for the immutable manifest files. It is invalidated by
+        // any catalog, inode, size, or modification-time change and therefore never turns a
+        // changed bundle into a ready model without a fresh SHA-256 pass.
+        let receipt = try ModelBundleValidator.validateForPreflight(
+            directory: directory,
+            manifest: model
+        )
 
-        let runtime = try await MLXModelLoader.load(modelDirectory: directory, family: model.tokenizerFamily)
+        // Current Qwen 3.5 MLX bundles expose a hybrid recurrent cache. Keep production setup on
+        // the conservative incremental/full path; benchmark-only defaults may still exercise
+        // selective transfer and batching explicitly.
+        let options: MLXRuntimeOptions = switch model.runtimeCapability {
+        case .hybridCacheSequential:
+            MLXRuntimeOptions(frontierStrategy: .incremental, logitMaterialization: .full)
+        case .kvCacheBatching:
+            MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .full)
+        }
+        let runtime = try await MLXModelLoader.load(
+            modelDirectory: directory,
+            family: model.tokenizerFamily,
+            options: options
+        )
         do {
             let digest = try runtime.mlxTokenizer.tokenizerDigest().hex
             guard digest == model.expectedTokenizerDigest else {
@@ -62,6 +81,25 @@ public enum MLXModelPreflight {
                 throw MLXRuntimeError.emptyPrepareResult
             }
             await runtime.resetKVCache()
+            // The profile is opened and checked against the live tokenizer above. Hash it only
+            // when this bundle/profile pair has not already passed the complete gate; stable file
+            // metadata in the receipt makes subsequent launches cheap without weakening the live
+            // profile contract.
+            if !(receipt?.hasReusableLiveValidation(
+                profileURL: try ModelContainer.profileURL(family: model.tokenizerFamily),
+                manifest: model,
+                profileSchemaVersion: Int(ACPF.currentSchemaVersion),
+                vocabularySize: runtime.metadata.vocabularySize
+            ) ?? false) {
+                try? MLXBundleValidationReceipt.recordFullValidation(
+                    directory: directory,
+                    manifest: model,
+                    profileURL: try ModelContainer.profileURL(family: model.tokenizerFamily),
+                    profileSchemaVersion: Int(ACPF.currentSchemaVersion),
+                    tokenizerDigest: digest,
+                    vocabularySize: runtime.metadata.vocabularySize
+                )
+            }
             return PreparedMLXModel(runtime: runtime, profile: profile, family: model.tokenizerFamily)
         } catch {
             await runtime.shutdown()
@@ -71,6 +109,25 @@ public enum MLXModelPreflight {
 
     public static func shutdown(_ prepared: PreparedMLXModel) async {
         await prepared.runtime.shutdown()
+    }
+
+    /// True only for failures proving installed bytes are incompatible with catalog/runtime
+    /// contracts. Resource pressure and other transient runtime failures remain retryable.
+    public static func isDeterministicArtifactFailure(_ error: Error) -> Bool {
+        if let runtimeError = error as? MLXRuntimeError {
+            switch runtimeError {
+            case .emptyPrepareResult, .invalidTokenID, .modelDirectoryMissing:
+                return true
+            case .invalidConstraintCount, .promptTooLong, .runtimeNotPrepared, .runtimeShutdown:
+                return false
+            }
+        }
+        return error is ModelBundleValidator.ValidationError
+            || error is ModelFileValidator.ValidationError
+            || error is PreflightError
+            || error is ACPFOpenError
+            || error is ACPFCLIError
+            || error is MLXTokenizerError
     }
 
     private static func validateFIMMarkers(_ runtime: MLXLocalModelRuntime) throws {

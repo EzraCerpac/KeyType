@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import MLXModelProfileGeneration
+import MLXModelRuntime
 import ModelManagement
 
 final class MLXModelPreflightTests: XCTestCase {
@@ -10,13 +11,30 @@ final class MLXModelPreflightTests: XCTestCase {
         ("KEYTYPE_MLX_4B_MODEL_DIR", "Qwen3.5-4B-MLX-4bit"),
     ]
 
+    func testDeterministicPreflightFailureRequiresBundleDiscard() {
+        XCTAssertTrue(MLXModelPreflight.isDeterministicArtifactFailure(
+            MLXModelPreflight.PreflightError.missingFIMMarker("<|fim_middle|>")
+        ))
+        XCTAssertTrue(MLXModelPreflight.isDeterministicArtifactFailure(
+            MLXRuntimeError.emptyPrepareResult
+        ))
+        XCTAssertTrue(MLXModelPreflight.isDeterministicArtifactFailure(
+            MLXRuntimeError.modelDirectoryMissing("missing")
+        ))
+        XCTAssertFalse(MLXModelPreflight.isDeterministicArtifactFailure(
+            MLXRuntimeError.runtimeShutdown
+        ))
+        XCTAssertFalse(MLXModelPreflight.isDeterministicArtifactFailure(CancellationError()))
+    }
+
     func testPinnedBundlePassesLivePreflight() async throws {
         guard let path = ProcessInfo.processInfo.environment["KEYTYPE_MLX_MODEL_DIR"], !path.isEmpty else {
             throw XCTSkip("KEYTYPE_MLX_MODEL_DIR is not set")
         }
-        let modelID = ProcessInfo.processInfo.environment["KEYTYPE_MLX_MODEL_ID"]
-            ?? MLXModelCatalog.recommended()?.id
-            ?? ""
+        guard let modelID = ProcessInfo.processInfo.environment["KEYTYPE_MLX_MODEL_ID"],
+              !modelID.isEmpty else {
+            throw XCTSkip("KEYTYPE_MLX_MODEL_ID is not set")
+        }
         guard let model = MLXModelCatalog.model(id: modelID) else {
             return XCTFail("missing MLX catalog entry \(modelID)")
         }
@@ -25,7 +43,7 @@ final class MLXModelPreflightTests: XCTestCase {
             model,
             directory: URL(fileURLWithPath: path, isDirectory: true)
         )
-        XCTAssertEqual(prepared.family, "qwen3-v151936")
+        XCTAssertEqual(prepared.family, MLXModelCatalog.qwenTokenizerFamily)
         await MLXModelPreflight.shutdown(prepared)
     }
 
@@ -42,7 +60,7 @@ final class MLXModelPreflightTests: XCTestCase {
                 model,
                 directory: URL(fileURLWithPath: try XCTUnwrap(environment[variable]), isDirectory: true)
             )
-            XCTAssertEqual(prepared.family, "qwen3-v151936")
+            XCTAssertEqual(prepared.family, MLXModelCatalog.qwenTokenizerFamily)
             await MLXModelPreflight.shutdown(prepared)
         }
     }

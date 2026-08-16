@@ -34,6 +34,50 @@ final class ModelBundleValidatorTests: XCTestCase {
         }
     }
 
+    func testPreflightReceiptIsReusableForAnUnchangedBundle() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let payload = Data("KeyType".utf8)
+        try payload.write(to: directory.appendingPathComponent("config.json"))
+        let manifest = makeManifest(file: .init(
+            relativePath: "config.json",
+            expectedSizeBytes: Int64(payload.count),
+            sha256: "4a6d314ff52f2bc0704a18906f240511027fff61e54f2915eab5c847ec1e8ff4"
+        ))
+
+        let first = try ModelBundleValidator.validateForPreflight(directory: directory, manifest: manifest)
+        XCTAssertNotNil(first)
+        let second = try ModelBundleValidator.validateForPreflight(directory: directory, manifest: manifest)
+        XCTAssertEqual(second, first)
+        XCTAssertEqual(second?.files.first?.relativePath, "config.json")
+    }
+
+    func testPreflightReceiptInvalidatesWhenARequiredFileChanges() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = Data("KeyType".utf8)
+        let path = directory.appendingPathComponent("config.json")
+        try original.write(to: path)
+        let manifest = makeManifest(file: .init(
+            relativePath: "config.json",
+            expectedSizeBytes: Int64(original.count),
+            sha256: "4a6d314ff52f2bc0704a18906f240511027fff61e54f2915eab5c847ec1e8ff4"
+        ))
+        _ = try ModelBundleValidator.validateForPreflight(directory: directory, manifest: manifest)
+
+        try Data("Changed".utf8).write(to: path)
+        XCTAssertThrowsError(try ModelBundleValidator.validateForPreflight(directory: directory, manifest: manifest)) { error in
+            XCTAssertTrue(error is ModelFileValidator.ValidationError)
+        }
+    }
+
+    private func makeDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keytype-model-bundle-(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
     private func makeManifest(file: VerifiedModelBundleFile) -> SupportedMLXModel {
         SupportedMLXModel(
             id: "fixture", displayName: "Fixture", onboardingLabel: "Fixture", detail: "Fixture",

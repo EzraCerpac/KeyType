@@ -29,7 +29,7 @@ final class MLXModelRuntimeTests: XCTestCase {
         let runtime = try await loadLocalRuntime()
         addTeardownBlock { await runtime.shutdown() }
 
-        XCTAssertEqual(runtime.metadata.family, "qwen3-v151936")
+        XCTAssertEqual(runtime.metadata.family, "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f")
         XCTAssertGreaterThan(runtime.metadata.vocabularySize, 100_000)
         XCTAssertGreaterThan(runtime.metadata.contextLength, 0)
 
@@ -42,8 +42,8 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertEqual(introspector.attr(for: 248045), .control)
         XCTAssertEqual(introspector.role(of: runtime.metadata.eosTokenID ?? -1), .eos)
         let digest = try runtime.mlxTokenizer.tokenizerDigest()
-        XCTAssertEqual(digest.lo, 2_452_974_444_257_079_205)
-        XCTAssertEqual(digest.hi, 9_295_119_246_367_943_770)
+        XCTAssertEqual(digest.lo, 15_277_373_715_889_304_358)
+        XCTAssertEqual(digest.hi, 1_125_775_986_005_019_755)
 
         let samples = ["hello", "Hello, world!", " leading whitespace", "naïve café"]
         for sample in samples {
@@ -79,16 +79,6 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertEqual(batch[1], branch)
         let rootLogits = try await runtime.anchoredLogits(anchor: anchor, suffix: [])
         XCTAssertEqual(batch[0], rootLogits)
-
-        let ranked = try await runtime.rankNextTokensBatch(
-            anchor: anchor,
-            suffixes: [suffix],
-            constraints: [RuntimeTokenConstraint()],
-            topK: 5
-        )
-        XCTAssertEqual(ranked.count, 1)
-        XCTAssertEqual(ranked[0].count, 5)
-        XCTAssertEqual(ranked[0].first?.tokenID, branch.max(by: { $0.logit < $1.logit })?.tokenID)
 
         let fresh = try await loadLocalRuntime()
         addTeardownBlock { await fresh.shutdown() }
@@ -208,6 +198,102 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertTrue(explicit[0].representedCompleteCandidateSet)
     }
 
+    func testSelectiveRootCanBeMaterializedFullyLater() async throws {
+        let runtime = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .incremental,
+                logitMaterialization: .selective
+            )
+        )
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+        let anchor = [TokenID(1)]
+
+        let selected = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .rawTop(count: 2))]
+        )
+        XCTAssertEqual(selected.count, 1)
+        XCTAssertEqual(selected[0].candidateLogits.count, 2)
+        XCTAssertFalse(selected[0].representedCompleteCandidateSet)
+
+        let full = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+        XCTAssertEqual(full[0].candidateLogits.count, runtime.metadata.vocabularySize)
+        XCTAssertTrue(full[0].representedCompleteCandidateSet)
+
+        let fullBatch = try await runtime.anchoredLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]]
+        )
+        XCTAssertEqual(fullBatch.count, 1)
+        XCTAssertEqual(fullBatch[0].count, runtime.metadata.vocabularySize)
+    }
+
+    func testInvalidFastPathRequestDoesNotPoisonFrontier() async throws {
+        let runtime = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .incremental,
+                logitMaterialization: .full
+            )
+        )
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+        let anchor = [TokenID(1)]
+        _ = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+
+        do {
+            _ = try await selective.selectLogitsBatch(
+                anchor: anchor,
+                suffixes: [[TokenID(99)]],
+                requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+            )
+            XCTFail("expected invalid token ID")
+        } catch let error as MLXRuntimeError {
+            XCTAssertEqual(error, .invalidTokenID(99))
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        _ = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[TokenID(2)]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertGreaterThan(metrics.frontierHits, 0)
+    }
+
+    func testReferenceStrategyDoesNotRegisterFrontier() async throws {
+        let runtime = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .reference,
+                logitMaterialization: .full
+            )
+        )
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+        let anchor = [TokenID(1)]
+        for suffix in [[], [TokenID(2)]] {
+            _ = try await selective.selectLogitsBatch(
+                anchor: anchor,
+                suffixes: [suffix],
+                requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+            )
+        }
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.frontierHits, 0)
+        XCTAssertEqual(metrics.frontierFallbacks, 2)
+    }
+
     func testDeviceBatchingUsesOneForwardPerFrontierDepthForKVOnlyModel() async throws {
         let runtime = makeSyntheticRuntime(
             options: MLXRuntimeOptions(
@@ -278,6 +364,8 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertEqual(metrics.batchedRows, 4)
         XCTAssertEqual(metrics.forwardCalls, 3)
         XCTAssertEqual(metrics.decodedTokenPositions, 5)
+        XCTAssertEqual(metrics.anchorTokenPositions, 1)
+        XCTAssertEqual(metrics.branchTokenPositions, 4)
         XCTAssertEqual(metrics.batchedFrontierFallbacks, 0)
     }
 
@@ -302,7 +390,7 @@ final class MLXModelRuntimeTests: XCTestCase {
         let loadStart = DispatchTime.now().uptimeNanoseconds
         let runtime = try await MLXModelLoader.load(
             modelDirectory: URL(fileURLWithPath: path),
-            family: "qwen3-v151936"
+            family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f"
         )
         let coldLoadMillis = elapsedMillis(since: loadStart)
         addTeardownBlock { await runtime.shutdown() }
@@ -355,8 +443,7 @@ final class MLXModelRuntimeTests: XCTestCase {
             ("Incremental", MLXRuntimeOptions(frontierStrategy: .incremental, logitMaterialization: .full), false),
             ("+ selective", MLXRuntimeOptions(frontierStrategy: .incremental, logitMaterialization: .selective), false),
             ("+ batching", MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .selective), false),
-            ("+ warm-up", MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .selective), true),
-            ("+ provisional", MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .selective), true)
+            ("+ warm-up", MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .selective), true)
         ]
 
         var oracleSignature: [TokenID]?
@@ -365,7 +452,7 @@ final class MLXModelRuntimeTests: XCTestCase {
         for (name, options, prewarm) in variants {
             let runtime = try await MLXModelLoader.load(
                 modelDirectory: URL(fileURLWithPath: try modelDirectoryPath()),
-                family: "qwen3-v151936",
+                family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f",
                 prewarm: prewarm,
                 options: options
             )
@@ -442,7 +529,7 @@ final class MLXModelRuntimeTests: XCTestCase {
         let path = try modelDirectoryPath(file: file, line: line)
         return try await MLXModelLoader.load(
             modelDirectory: URL(fileURLWithPath: path),
-            family: "qwen3-v151936"
+            family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f"
         )
     }
 

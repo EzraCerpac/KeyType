@@ -63,6 +63,110 @@ struct KeyTypeTests {
         #expect(CompletionController.adaptiveDebounceNanoseconds(lastGenerationLatencyMs: nil) == 25_000_000)
     }
 
+    @Test func provisionalAndFinalCandidatesUseTheSameVisibleTextNormalization() {
+        let context = TextFieldContext(beforeCursor: "I will", target: Self.target)
+        let request = CompletionRequest(context: context, prompt: "I will", mode: .prose)
+        let candidate = CompletionCandidate(text: "travel tomorrow")
+
+        #expect(CompletionController.visibleText(for: candidate, request: request) == " travel tomorrow")
+    }
+
+    @Test func visibleTextDropsPureSuffixCopiesAndEndOfLineWhitespace() {
+        let context = TextFieldContext(
+            beforeCursor: "I like",
+            afterCursor: " apples",
+            target: Self.target
+        )
+        let request = CompletionRequest(context: context, prompt: "I like", mode: .prose)
+        let duplicate = CompletionCandidate(text: " apples")
+        #expect(CompletionController.visibleText(for: duplicate, request: request) == nil)
+
+        let endContext = TextFieldContext(beforeCursor: "I like ", target: Self.target)
+        let endRequest = CompletionRequest(context: endContext, prompt: "I like", mode: .prose)
+        #expect(
+            CompletionController.visibleText(
+                for: CompletionCandidate(text: " apples "),
+                request: endRequest
+            ) == "apples"
+        )
+    }
+
+    @Test func provisionalMidWordHealingDoesNotRepeatTypedStem() {
+        let context = TextFieldContext(beforeCursor: "We should colla", target: Self.target)
+        let request = CompletionRequest(
+            context: context,
+            prompt: "We should",
+            requiredPrefixBytes: Array(" colla".utf8),
+            mode: .prose
+        )
+
+        #expect(
+            CompletionController.visibleText(
+                for: CompletionCandidate(text: "collaboration"),
+                request: request
+            ) == "boration"
+        )
+    }
+
+    @Test func generationGateClosesProvisionalBeforeFinalCommit() {
+        var gate = CompletionController.GenerationGate()
+        let identity = gate.begin(contextKey: "context")
+        #expect(gate.acceptsProvisional(
+            identity,
+            requestContextKey: "context",
+            latestContextKey: "context",
+            hasFocusedSnapshot: true
+        ))
+
+        gate.closeProvisional(for: identity)
+
+        #expect(!gate.acceptsProvisional(
+            identity,
+            requestContextKey: "context",
+            latestContextKey: "context",
+            hasFocusedSnapshot: true
+        ))
+        #expect(gate.acceptsFinal(
+            identity,
+            requestContextKey: "context",
+            latestContextKey: "context",
+            hasFocusedSnapshot: true
+        ))
+    }
+
+    @Test func generationGateRejectsQueuedCallbacksAfterResetOrNewRequest() {
+        var gate = CompletionController.GenerationGate()
+        let stale = gate.begin(contextKey: "old")
+        gate.invalidate()
+        #expect(!gate.acceptsFinal(
+            stale,
+            requestContextKey: "old",
+            latestContextKey: "old",
+            hasFocusedSnapshot: true
+        ))
+
+        let current = gate.begin(contextKey: "new")
+        #expect(!gate.acceptsProvisional(
+            current,
+            requestContextKey: "new",
+            latestContextKey: "different",
+            hasFocusedSnapshot: true
+        ))
+    }
+
+    @Test func modelLoadGateRejectsStaleLoadAndReloadAfterStop() {
+        var gate = CompletionController.ModelLoadGate()
+        let oldLoad = gate.begin(target: "old-model")
+        let reload = gate.begin(target: "new-model")
+
+        #expect(!gate.accepts(oldLoad, activeTarget: "old-model", isLoading: true))
+        #expect(gate.accepts(reload, activeTarget: "new-model", isLoading: true))
+        #expect(!gate.accepts(reload, activeTarget: "new-model", isLoading: false))
+
+        gate.invalidate()
+        #expect(!gate.accepts(reload, activeTarget: "new-model", isLoading: true))
+    }
+
     @Test func promptLimitUsesMLXPresetAndKeepsGGUFDefault() {
         #expect(
             CompletionController.promptLimit(forModelFilename: "Qwen3.5-2B-MLX-4bit") == 2_048

@@ -15,8 +15,8 @@ public struct MLXRuntimeOptions: Equatable, Codable, Sendable {
     public var logitMaterialization: MLXLogitMaterializationStrategy
 
     public init(
-        frontierStrategy: MLXFrontierStrategy = .batched,
-        logitMaterialization: MLXLogitMaterializationStrategy = .selective
+        frontierStrategy: MLXFrontierStrategy = .incremental,
+        logitMaterialization: MLXLogitMaterializationStrategy = .full
     ) {
         self.frontierStrategy = frontierStrategy
         self.logitMaterialization = logitMaterialization

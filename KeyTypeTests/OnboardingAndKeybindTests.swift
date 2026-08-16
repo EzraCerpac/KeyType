@@ -8,6 +8,7 @@
 
 import CoreGraphics
 import ModelManagement
+import Foundation
 import Testing
 @testable import KeyType
 
@@ -103,5 +104,47 @@ struct OnboardingAndKeybindTests {
         let request = queue.removeFirst()
         #expect(request?.model.id == model.id)
         #expect(request?.selectWhenReady == true)
+    }
+
+    // MARK: - Onboarding model persistence
+
+    @Test @MainActor func automaticReadyMLXSelectionPersistsAcrossSettingsReload() {
+        let suiteName = "KeyTypeTests.onboarding-model-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsStore(defaults: defaults)
+        let modelID = MLXModelCatalog.models[0].id
+
+        #expect(OnboardingView.persistSelectedModelIfReady(
+            modelID,
+            isReady: true,
+            settings: settings
+        ))
+        #expect(SettingsStore(defaults: defaults).selectedModelFilename == modelID)
+    }
+
+    @Test @MainActor func onboardingDoesNotPersistUnreadyOrDuplicateSelection() {
+        let suiteName = "KeyTypeTests.onboarding-model-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsStore(defaults: defaults)
+        let modelID = MLXModelCatalog.models[0].id
+
+        #expect(!OnboardingView.persistSelectedModelIfReady(
+            modelID,
+            isReady: false,
+            settings: settings
+        ))
+        #expect(settings.selectedModelFilename == nil)
+
+        settings.selectedModelFilename = modelID
+        #expect(!OnboardingView.persistSelectedModelIfReady(
+            modelID,
+            isReady: true,
+            settings: settings
+        ))
+        #expect(SettingsStore(defaults: defaults).selectedModelFilename == modelID)
     }
 }

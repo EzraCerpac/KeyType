@@ -4,6 +4,23 @@ import XCTest
 @testable import MLXModelRuntime
 
 final class MLXTokenizerAdapterTests: XCTestCase {
+    func testRawBytesReverseQwenByteLevelAlphabetBeforeUTF8Decoding() throws {
+        var tokens = byteLevelAlphabetTokens()
+        let mergedTokenID = tokens.count
+        tokens[mergedTokenID] = "\u{00C3}\u{00A9}"
+        let spaceTokenID = mergedTokenID + 1
+        tokens[spaceTokenID] = "\u{0120}hello"
+
+        let tokenizer = FakeTokenizer(tokens: tokens, usesByteLevelDecoding: true)
+        let adapter = MLXTokenizerAdapter(tokenizer: tokenizer, vocabularySize: tokens.count)
+
+        let incompleteLeadByteID = try XCTUnwrap(tokenizer.convertTokenToId("\u{00C3}"))
+        XCTAssertEqual(try adapter.rawBytes(for: TokenID(incompleteLeadByteID)), [0xC3])
+        XCTAssertEqual(try adapter.rawBytes(for: TokenID(mergedTokenID)), [0xC3, 0xA9])
+        XCTAssertEqual(try adapter.rawBytes(for: TokenID(spaceTokenID)), Array(" hello".utf8))
+        XCTAssertEqual(tokenizer.singletonDecodeCalls, 0)
+    }
+
     func testRawBytesPreserveByteFallbackTokens() throws {
         let tokenizer = FakeTokenizer(tokens: [
             0: "A",
@@ -55,10 +72,12 @@ final class MLXTokenizerAdapterTests: XCTestCase {
 
 private final class FakeTokenizer: @unchecked Sendable, MLXLMCommon.Tokenizer {
     let tokens: [Int: String]
+    let usesByteLevelDecoding: Bool
     private(set) var singletonDecodeCalls = 0
 
-    init(tokens: [Int: String]) {
+    init(tokens: [Int: String], usesByteLevelDecoding: Bool = false) {
         self.tokens = tokens
+        self.usesByteLevelDecoding = usesByteLevelDecoding
     }
 
     func encode(text: String, addSpecialTokens: Bool) -> [Int] {
@@ -68,6 +87,14 @@ private final class FakeTokenizer: @unchecked Sendable, MLXLMCommon.Tokenizer {
     func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
         if tokenIds.count == 1 {
             singletonDecodeCalls += 1
+        }
+        if usesByteLevelDecoding {
+            let bytes = tokenIds
+                .compactMap { tokens[$0] }
+                .flatMap { token in
+                    token.unicodeScalars.compactMap { byteLevelScalarToByte[$0.value] }
+                }
+            return String(decoding: bytes, as: UTF8.self)
         }
         return tokenIds.compactMap { id in
             guard let token = tokens[id] else { return nil }
@@ -96,4 +123,36 @@ private final class FakeTokenizer: @unchecked Sendable, MLXLMCommon.Tokenizer {
     ) throws -> [Int] {
         []
     }
+}
+
+private let byteLevelScalarToByte: [UInt32: UInt8] = {
+    Dictionary(uniqueKeysWithValues: byteLevelByteToScalar.enumerated().map { index, scalar in
+        (scalar.value, UInt8(index))
+    })
+}()
+
+private let byteLevelByteToScalar: [Unicode.Scalar] = {
+    var visibleBytes = Array(UInt8(ascii: "!")...UInt8(ascii: "~"))
+    visibleBytes += Array(UInt8(0xA1)...UInt8(0xAC))
+    visibleBytes += Array(UInt8(0xAE)...UInt8(0xFF))
+
+    var scalarValues = visibleBytes.map(UInt32.init)
+    var nextScalarValue: UInt32 = 0x100
+    for byte in UInt8.min...UInt8.max where !visibleBytes.contains(byte) {
+        visibleBytes.append(byte)
+        scalarValues.append(nextScalarValue)
+        nextScalarValue += 1
+    }
+
+    var result = [Unicode.Scalar](repeating: "\0", count: 256)
+    for (byte, scalarValue) in zip(visibleBytes, scalarValues) {
+        result[Int(byte)] = Unicode.Scalar(scalarValue)!
+    }
+    return result
+}()
+
+private func byteLevelAlphabetTokens() -> [Int: String] {
+    Dictionary(uniqueKeysWithValues: byteLevelByteToScalar.enumerated().map { index, scalar in
+        (index, String(scalar))
+    })
 }
