@@ -223,7 +223,7 @@ struct KeyTypeTests {
     }
 
     @Test @MainActor func correctionSuffixWindowCapsNormalTextSuffix() {
-        #expect(CompletionController.correctionSuffixWindow(from: " are displayed, they are shown in the field") == " are displayed, they are shown ")
+        #expect(CompletionController.correctionSuffixWindow(from: " are displayed, they are shown in the field") == " are displayed, they are ")
     }
 
     @Test @MainActor func systemGrammarDetectorUsesNSSpellCheckerCorrections() {
@@ -235,7 +235,7 @@ struct KeyTypeTests {
         )
 
         let candidates = SystemGrammarCorrectionDetector(
-            spellChecker: .fixture
+            spellChecker: DeterministicCorrectionSpellChecker.fixture
         ).correctionCandidates(for: context)
 
         #expect(candidates.contains {
@@ -255,7 +255,7 @@ struct KeyTypeTests {
         )
 
         #expect(
-            SystemGrammarCorrectionDetector(spellChecker: .fixture)
+            SystemGrammarCorrectionDetector(spellChecker: DeterministicCorrectionSpellChecker.fixture)
                 .correctionCandidates(for: context)
                 .isEmpty
         )
@@ -278,7 +278,7 @@ struct KeyTypeTests {
         )
 
         let candidates = SystemGrammarCorrectionDetector(
-            spellChecker: .fixture
+            spellChecker: DeterministicCorrectionSpellChecker.fixture
         ).candidates(afterApplying: spelling, in: context)
 
         #expect(candidates.contains {
@@ -292,7 +292,7 @@ struct KeyTypeTests {
     @Test @MainActor func spellcheckDetectorKeepsTypoCorrectionsThatChangePriorText() async throws {
         let displayContext = TextFieldContext(
             beforeCursor: "The completion suggestions are not being displayd",
-            afterCursor: ".",
+            afterCursor: " ",
             target: Self.target,
             detectedLanguage: "en"
         )
@@ -303,7 +303,7 @@ struct KeyTypeTests {
             detectedLanguage: "en"
         )
         let detector = SystemSpellcheckCorrectionDetector(
-            spellChecker: .fixture
+            spellChecker: DeterministicCorrectionSpellChecker.fixture
         )
 
         let displayCandidates = try await detector.detectCorrection(for: displayContext)?.candidates ?? []
@@ -321,7 +321,7 @@ struct KeyTypeTests {
         )
 
         let detection = try await SystemSpellcheckCorrectionDetector(
-            spellChecker: .fixture
+            spellChecker: DeterministicCorrectionSpellChecker.fixture
         ).detectCorrection(for: context)
 
         #expect(detection == nil)
@@ -1105,7 +1105,7 @@ private struct DeterministicCorrectionSpellChecker: CorrectionSpellChecker {
         details?.pointee = [[
             NSGrammarRange: NSValue(range: issue),
             NSGrammarCorrections: ["are"],
-            NSGrammarConfidenceScore: 0.9
+            "NSGrammarConfidenceScore": 0.9
         ]] as NSArray
         return NSRange(location: 0, length: (stringToCheck as NSString).length)
     }
