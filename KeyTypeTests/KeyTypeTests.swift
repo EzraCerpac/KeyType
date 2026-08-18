@@ -174,6 +174,26 @@ struct KeyTypeTests {
         ))
     }
 
+    @Test func optimisticSuggestionAdvanceInvalidatesQueuedCallbacks() {
+        var gate = CompletionController.GenerationGate()
+        let inFlight = gate.begin(contextKey: "before-typing")
+
+        gate.invalidate()
+
+        #expect(!gate.acceptsProvisional(
+            inFlight,
+            requestContextKey: "before-typing",
+            latestContextKey: "before-typing",
+            hasFocusedSnapshot: true
+        ))
+        #expect(!gate.acceptsFinal(
+            inFlight,
+            requestContextKey: "before-typing",
+            latestContextKey: "before-typing",
+            hasFocusedSnapshot: true
+        ))
+    }
+
     @Test func modelLoadGateRejectsStaleLoadAndReloadAfterStop() {
         var gate = CompletionController.ModelLoadGate()
         let oldLoad = gate.begin(target: "old-model")

@@ -2129,6 +2129,7 @@ final class CompletionController {
             debounceTask?.cancel()
             generationTask?.cancel()
             warmupTask?.cancel()
+            generationGate.invalidate()
             finishActiveLatencyTrace(outcome: "cached-reuse")
             holdAnchor = false
             return true
@@ -2160,6 +2161,7 @@ final class CompletionController {
         }
 
         latestContext = advanced.context
+        generationGate.invalidate()
         if advanced.remainingText.isEmpty {
             clearCompletion()
         } else {

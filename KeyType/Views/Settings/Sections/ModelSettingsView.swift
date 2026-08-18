@@ -82,7 +82,10 @@ struct ModelSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .task { availableModels = Self.loadModels() }
+        .task {
+            modelSetup.refresh()
+            availableModels = Self.loadModels()
+        }
         // A download/profile finishing changes a model's setup state but not `availableModels`,
         // which is loaded from disk. Reading every model's state here establishes the observation
         // dependency, so this fires (and re-reads the installed GGUFs) the moment one lands —
