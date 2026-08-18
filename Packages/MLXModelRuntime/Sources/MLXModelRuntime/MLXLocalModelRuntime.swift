@@ -32,6 +32,15 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
     private var metrics = MLXRuntimeMetrics()
     private var didShutdown = false
 
+    /// Shallow actor-owned state snapshot used to roll back a failed public operation. The cache
+    /// objects in the snapshot are never mutated directly by an operation: every branch decode
+    /// works on a deep copy, and batched decode works on a copied packed cache.
+    private struct RuntimeState {
+        let prepared: MLXBranchCache?
+        let frontierAnchor: [Int32]?
+        let frontier: [[Int32]: MLXBranchCache]
+    }
+
     /// Build a runtime from a local directory previously downloaded in MLX safetensor format.
     /// Prefer `MLXModelLoader.load(modelDirectory:)` for normal callers.
     init(
@@ -88,19 +97,19 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
 
         if promptTokens.isEmpty {
             prepared = nil
-            invalidateFrontier()
+            if options.frontierStrategy != .reference {
+                invalidateFrontier()
+            }
             return
         }
 
-        try validateTokenIDs(promptTokens)
+        try validateTokensAndContext(promptTokens)
         let promptIDs = promptTokens.map { Int32($0) }
         if let current = prepared,
            current.tokens == promptIDs
         {
             return
         }
-
-        invalidateFrontier()
 
         var next: MLXBranchCache
         if let current = prepared,
@@ -120,6 +129,9 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
             try evaluate(promptTokens, in: &next, materializeFull: materializeFull, workIsAnchor: true)
         }
         prepared = next
+        if options.frontierStrategy != .reference {
+            invalidateFrontier()
+        }
     }
 
     public func logitsForNextToken() async throws -> [TokenLogit] {
@@ -175,13 +187,13 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
             throw MLXRuntimeError.runtimeNotPrepared
         }
         try validateTokenIDs([tokenID])
-        var current = copyCache(prepared)
-        guard current.tokens.count < contextLength else {
+        guard prepared.tokens.count < contextLength else {
             throw MLXRuntimeError.promptTooLong(
-                promptTokens: current.tokens.count + 1,
+                promptTokens: prepared.tokens.count + 1,
                 contextLength: contextLength
             )
         }
+        var current = copyCache(prepared)
         try evaluate([tokenID], in: &current)
         try Task.checkCancellation()
         self.prepared = current
@@ -203,39 +215,48 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
     public func anchoredLogits(anchor: [TokenID], suffix: [TokenID]) async throws -> [TokenLogit] {
         try ensureActive()
         try Task.checkCancellation()
-        invalidateFrontier()
-
-        if anchor.isEmpty {
-            guard !suffix.isEmpty else { return [] }
-            guard suffix.count <= contextLength else {
-                throw MLXRuntimeError.promptTooLong(
-                    promptTokens: suffix.count,
-                    contextLength: contextLength
-                )
+        try validateSequence(anchor: anchor, suffix: suffix)
+        let state = stateSnapshot()
+        do {
+            if anchor.isEmpty {
+                guard !suffix.isEmpty else { return [] }
+                var branch = makeEmptyBranch()
+                try evaluate(suffix, in: &branch)
+                return try fullLogits(for: branch)
             }
-            var branch = makeEmptyBranch()
+
+            try await prepare(promptTokens: anchor)
+            guard let anchorCache = prepared else { return [] }
+            if options.frontierStrategy != .reference {
+                invalidateFrontier()
+            }
+            guard !suffix.isEmpty else { return try fullLogits(for: anchorCache) }
+
+            var branch = copyCache(anchorCache)
             try evaluate(suffix, in: &branch)
             return try fullLogits(for: branch)
+        } catch {
+            restore(state)
+            throw error
         }
-
-        try await prepare(promptTokens: anchor)
-        guard let anchorCache = prepared else { return [] }
-        guard anchor.count + suffix.count <= contextLength else {
-            throw MLXRuntimeError.promptTooLong(
-                promptTokens: anchor.count + suffix.count,
-                contextLength: contextLength
-            )
-        }
-        guard !suffix.isEmpty else { return try fullLogits(for: anchorCache) }
-
-        var branch = copyCache(anchorCache)
-        try evaluate(suffix, in: &branch)
-        return try fullLogits(for: branch)
     }
 
     /// Batch API with an optional resident frontier. Regular one-token beam levels decode only
     /// the appended token; irregular requests use the correctness-first replay path.
     public func anchoredLogitsBatch(
+        anchor: [TokenID],
+        suffixes: [[TokenID]]
+    ) async throws -> [[TokenLogit]] {
+        let state = stateSnapshot()
+        do {
+            return try await anchoredLogitsBatchImpl(anchor: anchor, suffixes: suffixes)
+        } catch {
+            restore(state)
+            throw error
+        }
+    }
+
+    private func anchoredLogitsBatchImpl(
         anchor: [TokenID],
         suffixes: [[TokenID]]
     ) async throws -> [[TokenLogit]] {
@@ -257,9 +278,11 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
                 return incremental
             }
         }
-        if !frontier.isEmpty { metrics.recordFrontierMiss() }
-        metrics.recordFrontierFallback()
-        invalidateFrontier()
+        if options.frontierStrategy != .reference {
+            if !frontier.isEmpty { metrics.recordFrontierMiss() }
+            metrics.recordFrontierFallback()
+            invalidateFrontier()
+        }
 
         if anchor.isEmpty {
             var results: [[TokenLogit]] = []
@@ -313,7 +336,7 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
             if suffix.isEmpty {
                 results.append(try fullLogits(for: anchorCache))
                 if shouldRegister {
-                    candidateFrontier[suffix.map { Int32($0) }] = copyCache(anchorCache)
+                    candidateFrontier[suffix.map { Int32($0) }] = anchorCache
                 }
                 continue
             }
@@ -333,6 +356,24 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
     }
 
     public func selectLogitsBatch(
+        anchor: [TokenID],
+        suffixes: [[TokenID]],
+        requests: [RuntimeLogitRequest]
+    ) async throws -> [RuntimeLogitSlice] {
+        let state = stateSnapshot()
+        do {
+            return try await selectLogitsBatchImpl(
+                anchor: anchor,
+                suffixes: suffixes,
+                requests: requests
+            )
+        } catch {
+            restore(state)
+            throw error
+        }
+    }
+
+    private func selectLogitsBatchImpl(
         anchor: [TokenID],
         suffixes: [[TokenID]],
         requests: [RuntimeLogitRequest]
@@ -379,9 +420,11 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
                 return incremental
             }
         }
-        if !frontier.isEmpty { metrics.recordFrontierMiss() }
-        metrics.recordFrontierFallback()
-        invalidateFrontier()
+        if options.frontierStrategy != .reference {
+            if !frontier.isEmpty { metrics.recordFrontierMiss() }
+            metrics.recordFrontierFallback()
+            invalidateFrontier()
+        }
 
         if anchor.isEmpty {
             var results: [RuntimeLogitSlice] = []
@@ -443,7 +486,7 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
             if suffix.isEmpty {
                 results.append(try slice(anchorCache, request: request))
                 if shouldRegister {
-                    candidateFrontier[suffix.map { Int32($0) }] = copyCache(anchorCache)
+                    candidateFrontier[suffix.map { Int32($0) }] = anchorCache
                 }
                 continue
             }
@@ -606,26 +649,21 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
         for expansion in expansions {
             grouped[expansion.parent, default: []].append(expansion.suffix)
         }
-        do {
-            var next: [[Int32]: MLXBranchCache] = [:]
-            for (parentKey, children) in grouped {
-                guard let parent = previous[parentKey] else { return nil }
-                for childKey in children {
-                    guard let token = childKey.last else { continue }
-                    var child = copyCache(parent)
-                    try evaluate([TokenID(token)], in: &child)
-                    try Task.checkCancellation()
-                    next[childKey] = child
-                }
+        var next: [[Int32]: MLXBranchCache] = [:]
+        for (parentKey, children) in grouped {
+            guard let parent = previous[parentKey] else { return nil }
+            for childKey in children {
+                guard let token = childKey.last else { continue }
+                var child = copyCache(parent)
+                try evaluate([TokenID(token)], in: &child)
+                try Task.checkCancellation()
+                next[childKey] = child
             }
-            try Task.checkCancellation()
-            frontierAnchor = anchorIDs
-            frontier = next
-            return suffixes.map { next[$0.map { Int32($0) }]?.logits ?? [] }
-        } catch {
-            invalidateFrontier()
-            throw error
         }
+        try Task.checkCancellation()
+        frontierAnchor = anchorIDs
+        frontier = next
+        return suffixes.map { next[$0.map { Int32($0) }]?.logits ?? [] }
     }
 
     private func incrementalSelectiveBatchIfPossible(
@@ -646,37 +684,32 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
         for expansion in expansions {
             grouped[expansion.parent, default: []].append(expansion.suffix)
         }
-        do {
-            var next: [[Int32]: MLXBranchCache] = [:]
-            for (parentKey, children) in grouped {
-                guard let parent = previous[parentKey] else { return nil }
-                for childKey in children {
-                    guard let token = childKey.last else { continue }
-                    var child = copyCache(parent)
-                    try evaluate([TokenID(token)], in: &child, materializeFull: false)
-                    try Task.checkCancellation()
-                    next[childKey] = child
-                }
+        var next: [[Int32]: MLXBranchCache] = [:]
+        for (parentKey, children) in grouped {
+            guard let parent = previous[parentKey] else { return nil }
+            for childKey in children {
+                guard let token = childKey.last else { continue }
+                var child = copyCache(parent)
+                try evaluate([TokenID(token)], in: &child, materializeFull: false)
+                try Task.checkCancellation()
+                next[childKey] = child
             }
-            try Task.checkCancellation()
-            let results = try zip(suffixes, requests).map { suffix, request in
-                guard let branch = next[suffix.map { Int32($0) }] else {
-                    return RuntimeLogitSlice(
-                        globalArgmaxTokenID: nil,
-                        candidateLogits: [],
-                        representedCompleteCandidateSet: true
-                    )
-                }
-                return try slice(branch, request: request)
-            }
-            try Task.checkCancellation()
-            frontierAnchor = anchorIDs
-            frontier = next
-            return results
-        } catch {
-            invalidateFrontier()
-            throw error
         }
+        try Task.checkCancellation()
+        let results = try zip(suffixes, requests).map { suffix, request in
+            guard let branch = next[suffix.map { Int32($0) }] else {
+                return RuntimeLogitSlice(
+                    globalArgmaxTokenID: nil,
+                    candidateLogits: [],
+                    representedCompleteCandidateSet: true
+                )
+            }
+            return try slice(branch, request: request)
+        }
+        try Task.checkCancellation()
+        frontierAnchor = anchorIDs
+        frontier = next
+        return results
     }
 
     /// Execute one-token frontier expansion as one MLX forward when every cache layer can safely
@@ -756,59 +789,92 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
 
         var result: [any KVCache] = []
         result.reserveCapacity(first.cache.count)
-        var didRecordBatchCopy = false
         for layer in first.cache.indices {
             let caches = parents.map { $0.cache[layer] }
-            guard caches.allSatisfy({ $0 is KVCacheSimple }) else { return nil }
-            guard Set(caches.map(\.offset)).count == 1,
-                  Set(caches.map(\.maxSize)).count == 1
-            else { return nil }
-            let states = caches.map(\.state)
-            guard let stateCount = states.first?.count,
-                  stateCount > 0,
-                  states.allSatisfy({ $0.count == stateCount })
-            else { return nil }
-            var batched = caches[0].copy()
-            if !didRecordBatchCopy {
-                metrics.recordCacheCopy()
-                didRecordBatchCopy = true
-            }
-            var combined: [MLXArray] = []
-            combined.reserveCapacity(stateCount)
-            for stateIndex in 0..<stateCount {
-                let reference = states[0][stateIndex]
-                guard reference.ndim >= 1,
-                      states.allSatisfy({ state in
-                          let value = state[stateIndex]
-                          guard value.ndim == reference.ndim, value.dim(0) == 1 else { return false }
-                          return (1..<value.ndim).allSatisfy { value.dim($0) == reference.dim($0) }
-                      })
-                else { return nil }
-                combined.append(MLX.concatenated(
-                    states.map { $0[stateIndex] },
-                    axis: 0
-                ))
-            }
-            batched.state = combined
+            guard let batched = makeBatchedCache(caches) else { return nil }
             result.append(batched)
         }
         return result
     }
 
     private func supportsDeviceBatch(_ parents: [MLXBranchCache]) -> Bool {
-        !parents.isEmpty && parents.allSatisfy { branch in
-            branch.cache.allSatisfy { $0 is KVCacheSimple }
+        guard let first = parents.first,
+              parents.allSatisfy({ $0.cache.count == first.cache.count })
+        else { return false }
+        return first.cache.indices.allSatisfy { layer in
+            isBatchableCache(parents.map { $0.cache[layer] })
         }
+    }
+
+    /// The packed path is currently proven only for ordinary KV rows. Recurrent Mamba rows expose
+    /// public copy/filter APIs, but current Qwen hybrid models change near-tied logits when those
+    /// rows are packed; keeping them out of this gate preserves exact reference parity. Unknown
+    /// cache classes and mixed layouts fall back to the sequential frontier path.
+    private func isBatchableCache(_ caches: [any KVCache]) -> Bool {
+        guard let first = caches.first, !caches.isEmpty else { return false }
+        guard caches.allSatisfy({ $0.offset == first.offset && $0.maxSize == first.maxSize }) else {
+            return false
+        }
+
+        if caches.allSatisfy({ $0 is KVCacheSimple }) {
+            return cacheStatesAreBatchable(caches.map(\.state))
+        }
+
+        guard caches.allSatisfy({ $0 is CacheList }) else { return false }
+        let lists = caches.compactMap { $0 as? CacheList }
+        guard lists.count == caches.count,
+              lists.dropFirst().allSatisfy({ $0.metaState == lists[0].metaState }),
+              let childCount = lists[0].metaState.first.flatMap(Int.init),
+              childCount > 0
+        else { return false }
+        return (0..<childCount).allSatisfy { child in
+            isBatchableCache(lists.map { $0[child] })
+        }
+    }
+
+    private func cacheStatesAreBatchable(_ states: [[MLXArray]]) -> Bool {
+        guard let first = states.first, !first.isEmpty else { return false }
+        guard states.dropFirst().allSatisfy({ $0.count == first.count }) else { return false }
+        return first.indices.allSatisfy { index in
+            let reference = first[index]
+            guard reference.ndim >= 1, reference.dim(0) == 1 else { return false }
+            return states.dropFirst().allSatisfy { state in
+                let value = state[index]
+                return value.ndim == reference.ndim
+                    && value.dim(0) == 1
+                    && (1..<value.ndim).allSatisfy { value.dim($0) == reference.dim($0) }
+            }
+        }
+    }
+
+    private func makeBatchedCache(_ caches: [any KVCache]) -> (any KVCache)? {
+        guard let first = caches.first, isBatchableCache(caches) else { return nil }
+
+        if caches.allSatisfy({ $0 is KVCacheSimple }) {
+            var batched = first.copy()
+            metrics.recordCacheCopy()
+            batched.state = first.state.indices.map { index in
+                MLX.concatenated(caches.map { $0.state[index] }, axis: 0)
+            }
+            return batched
+        }
+
+        var batched = first.copy()
+        metrics.recordCacheCopy()
+        batched.state = first.state.indices.map { index in
+            MLX.concatenated(caches.map { $0.state[index] }, axis: 0)
+        }
+        return batched
     }
 
     private func rowCache(
         from batchedCache: [any KVCache],
         row: Int
     ) -> [any KVCache] {
-        metrics.recordCacheCopy()
         let rowIndex = MLXArray([Int32(row)])
         return batchedCache.map { cache in
             var single = cache.copy()
+            metrics.recordCacheCopy()
             single.state = cache.state.map { $0[rowIndex] }
             return single
         }
@@ -826,6 +892,20 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
     private func invalidateFrontier() {
         frontierAnchor = nil
         frontier.removeAll(keepingCapacity: true)
+    }
+
+    private func stateSnapshot() -> RuntimeState {
+        RuntimeState(
+            prepared: prepared,
+            frontierAnchor: frontierAnchor,
+            frontier: frontier
+        )
+    }
+
+    private func restore(_ state: RuntimeState) {
+        prepared = state.prepared
+        frontierAnchor = state.frontierAnchor
+        frontier = state.frontier
     }
 
     private func fullLogits(for branch: MLXBranchCache) throws -> [TokenLogit] {
@@ -936,34 +1016,60 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
             guard selectedCount < metadata.vocabularySize else {
                 return try slice(branch, request: RuntimeLogitRequest(selection: .fullVocabulary))
             }
-            let probeCount = min(selectedCount + 1, metadata.vocabularySize)
-            let probeIndices = argPartition(-row, kth: probeCount - 1, axis: -1)[0..<probeCount]
-            try Task.checkCancellation()
-            let probeValues = takeAlong(row, probeIndices, axis: -1)
-            eval(probeIndices, probeValues)
-            try Task.checkCancellation()
-            let rawIDs = probeIndices.asArray(Int32.self)
-            let ids: [TokenID] = rawIDs.map { TokenID($0) }
-            let values = probeValues.asArray(Float.self)
-            var ranked: [TokenLogit] = []
-            ranked.reserveCapacity(ids.count)
-            for index in ids.indices {
-                ranked.append(TokenLogit(tokenID: ids[index], logit: values[index]))
+            let boundedProbeLimit: Int
+            if metadata.vocabularySize <= 100 {
+                boundedProbeLimit = metadata.vocabularySize
+            } else {
+                boundedProbeLimit = min(2_048, max(1, metadata.vocabularySize / 100 - 1))
             }
-            ranked.sort {
-                $0.logit != $1.logit ? $0.logit > $1.logit : $0.tokenID < $1.tokenID
-            }
-            if ranked.count > selectedCount,
-               ranked[selectedCount - 1].logit == ranked[selectedCount].logit
-            {
+            guard selectedCount + 1 <= boundedProbeLimit else {
                 return try slice(branch, request: RuntimeLogitRequest(selection: .fullVocabulary))
             }
-            let logits = Array(ranked.prefix(selectedCount))
-            metrics.recordLogitMaterialization(
-                valueCount: logits.count,
-                byteCount: logits.count * MemoryLayout<Float>.stride,
-                fullVocabulary: false
-            )
+
+            var probeCount = selectedCount + 1
+            let logits: [TokenLogit]
+            while true {
+                let probeIndices = argPartition(-row, kth: probeCount - 1, axis: -1)[0..<probeCount]
+                try Task.checkCancellation()
+                let probeValues = takeAlong(row, probeIndices, axis: -1)
+                let sortedProbeValues = sorted(probeValues)
+                eval(sortedProbeValues)
+                try Task.checkCancellation()
+                let probeMinimum = sortedProbeValues[0].item(Float.self)
+                let boundary = sortedProbeValues[probeCount - selectedCount].item(Float.self)
+                metrics.recordLogitMaterialization(
+                    valueCount: 2,
+                    byteCount: 2 * MemoryLayout<Float>.stride,
+                    fullVocabulary: false
+                )
+                let boundaryIsAmbiguous = probeMinimum >= boundary
+                if boundaryIsAmbiguous {
+                    guard probeCount < boundedProbeLimit else {
+                        return try slice(branch, request: RuntimeLogitRequest(selection: .fullVocabulary))
+                    }
+                    probeCount = min(boundedProbeLimit, max(probeCount + 1, probeCount * 2))
+                    continue
+                }
+
+                let rawIDs = probeIndices.asArray(Int32.self)
+                let ids: [TokenID] = rawIDs.map { TokenID($0) }
+                let values = probeValues.asArray(Float.self)
+                var ranked: [TokenLogit] = []
+                ranked.reserveCapacity(ids.count)
+                for index in ids.indices {
+                    ranked.append(TokenLogit(tokenID: ids[index], logit: values[index]))
+                }
+                ranked.sort {
+                    $0.logit != $1.logit ? $0.logit > $1.logit : $0.tokenID < $1.tokenID
+                }
+                metrics.recordLogitMaterialization(
+                    valueCount: ranked.count,
+                    byteCount: ranked.count * MemoryLayout<Float>.stride,
+                    fullVocabulary: false
+                )
+                logits = Array(ranked.prefix(selectedCount))
+                break
+            }
             result = RuntimeLogitSlice(
                 globalArgmaxTokenID: globalArgmax,
                 candidateLogits: logits,
@@ -986,24 +1092,35 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
         }
     }
 
-    /// Validate complete request before touching resident frontier. Fast paths must not be able
-    /// to bypass token or context-limit checks that replay path performs.
-    private func validateRequest(anchor: [TokenID], suffixes: [[TokenID]]) throws {
-        guard anchor.count <= contextLength else {
+    private func validateTokensAndContext(_ tokenIDs: [TokenID]) throws {
+        guard tokenIDs.count <= contextLength else {
             throw MLXRuntimeError.promptTooLong(
-                promptTokens: anchor.count,
+                promptTokens: tokenIDs.count,
+                contextLength: contextLength
+            )
+        }
+        try validateTokenIDs(tokenIDs)
+    }
+
+    private func validateSequence(anchor: [TokenID], suffix: [TokenID]) throws {
+        guard anchor.count + suffix.count <= contextLength else {
+            throw MLXRuntimeError.promptTooLong(
+                promptTokens: anchor.count + suffix.count,
                 contextLength: contextLength
             )
         }
         try validateTokenIDs(anchor)
+        try validateTokenIDs(suffix)
+    }
+
+    /// Validate complete request before touching resident frontier. Fast paths must not be able
+    /// to bypass token or context-limit checks that replay path performs.
+    private func validateRequest(anchor: [TokenID], suffixes: [[TokenID]]) throws {
         for suffix in suffixes {
-            guard anchor.count + suffix.count <= contextLength else {
-                throw MLXRuntimeError.promptTooLong(
-                    promptTokens: anchor.count + suffix.count,
-                    contextLength: contextLength
-                )
-            }
-            try validateTokenIDs(suffix)
+            try validateSequence(anchor: anchor, suffix: suffix)
+        }
+        if suffixes.isEmpty {
+            try validateTokensAndContext(anchor)
         }
     }
 

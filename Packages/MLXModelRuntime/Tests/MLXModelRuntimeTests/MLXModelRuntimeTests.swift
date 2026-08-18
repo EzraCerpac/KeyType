@@ -153,7 +153,12 @@ final class MLXModelRuntimeTests: XCTestCase {
     }
 
     func testSelectiveLogitsUseExactIDsAndBatchFrontier() async throws {
-        let runtime = try await loadLocalRuntime()
+        let runtime = try await loadLocalRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .incremental,
+                logitMaterialization: .selective
+            )
+        )
         addTeardownBlock { await runtime.shutdown() }
         let selective: any SelectiveLogitRuntime = runtime
 
@@ -184,9 +189,9 @@ final class MLXModelRuntimeTests: XCTestCase {
         })
 
         let metrics = await runtime.metricsSnapshot()
-        XCTAssertTrue(metrics.batchedFrontierHits > 0 || metrics.batchedFrontierFallbacks > 0)
+        XCTAssertGreaterThan(metrics.frontierHits, 0)
         XCTAssertGreaterThanOrEqual(metrics.fullVocabularyMaterializations, 1)
-        XCTAssertLessThanOrEqual(metrics.materializedLogitValues, runtime.metadata.vocabularySize * 2 + 16)
+        XCTAssertLessThanOrEqual(metrics.materializedLogitValues, runtime.metadata.vocabularySize * 3 + 32)
 
         let explicitIDs = Array(selected[0].candidateLogits.prefix(3).map(\.tokenID))
         let explicit = try await selective.selectLogitsBatch(
@@ -234,6 +239,59 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertEqual(fullBatch[0].count, runtime.metadata.vocabularySize)
     }
 
+    func testSelectiveTieProbeExpandsWithoutFullVocabularyTransfer() async throws {
+        let runtime = makeSyntheticTieRuntime(tiedTokenCount: 4)
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+
+        let selected = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[2]],
+            requests: [RuntimeLogitRequest(selection: .rawTop(count: 2))]
+        )
+
+        XCTAssertEqual(selected[0].candidateLogits.map(\.tokenID), [0, 1])
+        XCTAssertFalse(selected[0].representedCompleteCandidateSet)
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.fullVocabularyMaterializations, 0)
+        XCTAssertGreaterThan(metrics.materializedLogitValues, 3)
+    }
+
+    func testSelectiveExactTieBoundaryStopsAtFirstProbe() async throws {
+        let runtime = makeSyntheticTieRuntime(tiedTokenCount: 2)
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+
+        let selected = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[2]],
+            requests: [RuntimeLogitRequest(selection: .rawTop(count: 2))]
+        )
+
+        XCTAssertEqual(selected[0].candidateLogits.map(\.tokenID), [0, 1])
+        XCTAssertFalse(selected[0].representedCompleteCandidateSet)
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.materializedLogitValues, 5)
+        XCTAssertEqual(metrics.fullVocabularyMaterializations, 0)
+    }
+
+    func testSelectiveTieProbeFallsBackAtBoundedCap() async throws {
+        let runtime = makeSyntheticTieRuntime(tiedTokenCount: 1_000)
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+
+        let selected = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[2]],
+            requests: [RuntimeLogitRequest(selection: .rawTop(count: 2))]
+        )
+
+        XCTAssertEqual(selected[0].candidateLogits.count, runtime.metadata.vocabularySize)
+        XCTAssertTrue(selected[0].representedCompleteCandidateSet)
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.fullVocabularyMaterializations, 1)
+    }
+
     func testInvalidFastPathRequestDoesNotPoisonFrontier() async throws {
         let runtime = makeSyntheticRuntime(
             options: MLXRuntimeOptions(
@@ -272,6 +330,161 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertGreaterThan(metrics.frontierHits, 0)
     }
 
+    func testReferenceStrategyDoesNotRecordFrontierWork() async throws {
+        let runtime = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .reference,
+                logitMaterialization: .full
+            )
+        )
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+
+        _ = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[], [2]],
+            requests: [
+                RuntimeLogitRequest(selection: .fullVocabulary),
+                RuntimeLogitRequest(selection: .fullVocabulary)
+            ]
+        )
+
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.frontierHits, 0)
+        XCTAssertEqual(metrics.frontierMisses, 0)
+        XCTAssertEqual(metrics.frontierFallbacks, 0)
+        XCTAssertEqual(metrics.batchedFrontierHits, 0)
+        XCTAssertEqual(metrics.batchedFrontierFallbacks, 0)
+    }
+
+    func testDecodeNextRejectsContextOverflowBeforeCopyingCache() async throws {
+        let runtime = makeSyntheticRuntime(options: .init(), contextLength: 1)
+        addTeardownBlock { await runtime.shutdown() }
+
+        try await runtime.prepare(promptTokens: [1])
+        await runtime.resetMetrics()
+
+        do {
+            _ = try await runtime.decodeNext(tokenID: 2)
+            XCTFail("expected context overflow")
+        } catch let error as MLXRuntimeError {
+            XCTAssertEqual(error, .promptTooLong(promptTokens: 2, contextLength: 1))
+        }
+
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.cacheCopies, 0)
+    }
+
+    func testInvalidAnchoredRequestPreservesResidentFrontier() async throws {
+        let runtime = makeSyntheticRuntime(options: .init())
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+
+        _ = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[2]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+
+        do {
+            _ = try await runtime.anchoredLogits(anchor: [99], suffix: [])
+            XCTFail("expected invalid anchor token")
+        } catch let error as MLXRuntimeError {
+            XCTAssertEqual(error, .invalidTokenID(99))
+        }
+
+        await runtime.resetMetrics()
+        _ = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[2, 3]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.frontierHits, 1)
+    }
+
+    func testResidentFrontierSurvivesIncrementalDecodeError() async throws {
+        let runtime = makeThrowingSyntheticRuntime()
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+
+        _ = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[2], [3]],
+            requests: [
+                RuntimeLogitRequest(selection: .fullVocabulary),
+                RuntimeLogitRequest(selection: .fullVocabulary)
+            ]
+        )
+
+        do {
+            _ = try await selective.selectLogitsBatch(
+                anchor: [1],
+                suffixes: [[2, 4], [3, 5]],
+                requests: [
+                    RuntimeLogitRequest(selection: .fullVocabulary),
+                    RuntimeLogitRequest(selection: .fullVocabulary)
+                ]
+            )
+            XCTFail("expected synthetic decode error")
+        } catch let error as SyntheticRuntimeError {
+            XCTAssertEqual(error, .injectedFailure)
+        }
+
+        await runtime.resetMetrics()
+        _ = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[2, 5]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.frontierHits, 1)
+    }
+
+    func testRootFrontierRegistrationDoesNotCopyPreparedCache() async throws {
+        let runtime = makeSyntheticRuntime(options: .init())
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+
+        _ = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.cacheCopies, 0)
+    }
+
+    func testDeviceBatchingFallsBackForHybridKVAndMambaCaches() async throws {
+        let runtime = makeSyntheticHybridRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .batched,
+                logitMaterialization: .full
+            )
+        )
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+
+        _ = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+        _ = try await selective.selectLogitsBatch(
+            anchor: [1],
+            suffixes: [[2], [3]],
+            requests: [
+                RuntimeLogitRequest(selection: .fullVocabulary),
+                RuntimeLogitRequest(selection: .fullVocabulary)
+            ]
+        )
+
+        let metrics = await runtime.metricsSnapshot()
+        XCTAssertEqual(metrics.batchedFrontierHits, 0)
+        XCTAssertEqual(metrics.batchedFrontierFallbacks, 1)
+    }
+
     func testReferenceStrategyDoesNotRegisterFrontier() async throws {
         let runtime = makeSyntheticRuntime(
             options: MLXRuntimeOptions(
@@ -291,7 +504,7 @@ final class MLXModelRuntimeTests: XCTestCase {
         }
         let metrics = await runtime.metricsSnapshot()
         XCTAssertEqual(metrics.frontierHits, 0)
-        XCTAssertEqual(metrics.frontierFallbacks, 2)
+        XCTAssertEqual(metrics.frontierFallbacks, 0)
     }
 
     func testDeviceBatchingUsesOneForwardPerFrontierDepthForKVOnlyModel() async throws {
@@ -523,17 +736,22 @@ final class MLXModelRuntimeTests: XCTestCase {
     }
 
     private func loadLocalRuntime(
+        options: MLXRuntimeOptions = .init(),
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws -> MLXLocalModelRuntime {
         let path = try modelDirectoryPath(file: file, line: line)
         return try await MLXModelLoader.load(
             modelDirectory: URL(fileURLWithPath: path),
-            family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f"
+            family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f",
+            options: options
         )
     }
 
-    private func makeSyntheticRuntime(options: MLXRuntimeOptions) -> MLXLocalModelRuntime {
+    private func makeSyntheticRuntime(
+        options: MLXRuntimeOptions,
+        contextLength: Int = 128
+    ) -> MLXLocalModelRuntime {
         let context = ModelContext(
             configuration: ModelConfiguration(id: "synthetic-kv-only"),
             model: SyntheticKVOnlyLanguageModel(vocabularySize: 8),
@@ -542,9 +760,61 @@ final class MLXModelRuntimeTests: XCTestCase {
         )
         return MLXLocalModelRuntime(
             context: context,
-            contextLength: 128,
+            contextLength: contextLength,
             family: "synthetic-kv-only",
             options: options
+        )
+    }
+
+    private func makeThrowingSyntheticRuntime() -> MLXLocalModelRuntime {
+        let context = ModelContext(
+            configuration: ModelConfiguration(id: "synthetic-throwing-kv-only"),
+            model: ThrowingSyntheticKVOnlyLanguageModel(vocabularySize: 8),
+            processor: StandInUserInputProcessor(),
+            tokenizer: SyntheticMLXTokenizer(vocabularySize: 8)
+        )
+        return MLXLocalModelRuntime(
+            context: context,
+            contextLength: 128,
+            family: "synthetic-throwing-kv-only",
+            options: .init()
+        )
+    }
+
+    private func makeSyntheticHybridRuntime(options: MLXRuntimeOptions) -> MLXLocalModelRuntime {
+        let context = ModelContext(
+            configuration: ModelConfiguration(id: "synthetic-hybrid"),
+            model: SyntheticHybridLanguageModel(vocabularySize: 8),
+            processor: StandInUserInputProcessor(),
+            tokenizer: SyntheticMLXTokenizer(vocabularySize: 8)
+        )
+        return MLXLocalModelRuntime(
+            context: context,
+            contextLength: 128,
+            family: "synthetic-hybrid",
+            options: options
+        )
+    }
+
+    private func makeSyntheticTieRuntime(tiedTokenCount: Int) -> MLXLocalModelRuntime {
+        let vocabularySize = 1_000
+        let context = ModelContext(
+            configuration: ModelConfiguration(id: "synthetic-ties"),
+            model: SyntheticTieLanguageModel(
+                vocabularySize: vocabularySize,
+                tiedTokenCount: tiedTokenCount
+            ),
+            processor: StandInUserInputProcessor(),
+            tokenizer: SyntheticMLXTokenizer(vocabularySize: vocabularySize)
+        )
+        return MLXLocalModelRuntime(
+            context: context,
+            contextLength: 128,
+            family: "synthetic-ties",
+            options: MLXRuntimeOptions(
+                frontierStrategy: .incremental,
+                logitMaterialization: .selective
+            )
         )
     }
 
@@ -634,7 +904,7 @@ private struct SyntheticMLXTokenizer: Tokenizer {
     }
 }
 
-private final class SyntheticKVOnlyLanguageModel: Module, LanguageModel {
+private class SyntheticKVOnlyLanguageModel: Module, LanguageModel {
     let vocabularySize: Int
 
     init(vocabularySize: Int) {
@@ -678,12 +948,79 @@ private final class SyntheticKVOnlyLanguageModel: Module, LanguageModel {
         makeLogits(inputs[.ellipsis, -1].asArray(Int32.self))
     }
 
-    private func makeLogits(_ tokens: [Int32]) -> MLXArray {
+    fileprivate func makeLogits(_ tokens: [Int32]) -> MLXArray {
         let values = tokens.flatMap { token in
             (0..<vocabularySize).map { candidate in
                 Float((Int(token) + candidate) % vocabularySize)
             }
         }
         return MLXArray(values).reshaped([tokens.count, 1, vocabularySize])
+    }
+}
+
+private enum SyntheticRuntimeError: Error, Equatable {
+    case injectedFailure
+}
+
+private final class SyntheticTieLanguageModel: SyntheticKVOnlyLanguageModel {
+    private let tiedTokenCount: Int
+
+    init(vocabularySize: Int, tiedTokenCount: Int) {
+        self.tiedTokenCount = tiedTokenCount
+        super.init(vocabularySize: vocabularySize)
+    }
+
+    override fileprivate func makeLogits(_ tokens: [Int32]) -> MLXArray {
+        let values = tokens.flatMap { _ in
+            (0..<vocabularySize).map { candidate in
+                candidate < tiedTokenCount ? Float(1) : Float(0)
+            }
+        }
+        return MLXArray(values).reshaped([tokens.count, 1, vocabularySize])
+    }
+}
+
+private final class ThrowingSyntheticKVOnlyLanguageModel: SyntheticKVOnlyLanguageModel {
+    override func prepare(_ input: LMInput, cache: [any KVCache], windowSize: Int?) throws -> PrepareResult {
+        if input.text.tokens.asArray(Int32.self).contains(4) {
+            throw SyntheticRuntimeError.injectedFailure
+        }
+        return try super.prepare(input, cache: cache, windowSize: windowSize)
+    }
+}
+
+private final class SyntheticHybridLanguageModel: SyntheticKVOnlyLanguageModel {
+    override func newCache(parameters: GenerateParameters?) -> [any KVCache] {
+        [KVCacheSimple(), MambaCache()]
+    }
+
+    override func prepare(_ input: LMInput, cache: [any KVCache], windowSize: Int?) throws -> PrepareResult {
+        let tokens = input.text.tokens
+        let batch = tokens.dim(0)
+        let sequence = tokens.dim(1)
+        let keys = MLXArray.zeros([batch, 1, sequence, 1])
+        var caches = cache
+        _ = caches[0].update(keys: keys, values: keys)
+        caches[1].state = [MLXArray.zeros([batch, 1]), MLXArray.zeros([batch, 1])]
+        let lastTokens = tokens[.ellipsis, -1].asArray(Int32.self)
+        return .logits(LMOutput(logits: makeLogits(lastTokens)))
+    }
+
+    override func callAsFunction(
+        _ input: LMInput.Text,
+        cache: [any KVCache]?,
+        state: LMOutput.State?
+    ) -> LMOutput {
+        if let cache, cache.count > 1 {
+            let tokens = input.tokens
+            let batch = tokens.dim(0)
+            let sequence = tokens.dim(1)
+            let keys = MLXArray.zeros([batch, 1, sequence, 1])
+            var caches = cache
+            _ = caches[0].update(keys: keys, values: keys)
+            caches[1].state = [MLXArray.zeros([batch, 1]), MLXArray.zeros([batch, 1])]
+            return LMOutput(logits: makeLogits(tokens[.ellipsis, -1].asArray(Int32.self)))
+        }
+        return LMOutput(logits: makeLogits(input.tokens[.ellipsis, -1].asArray(Int32.self)))
     }
 }
