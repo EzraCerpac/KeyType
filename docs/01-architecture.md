@@ -93,6 +93,9 @@ an actor, and implements the same prepare/decode/anchored/batched contract. Runt
 logits stay behind `SelectiveLogitRuntime`, the seam consumed by constrained generation. It is not
 wired as the shipped default, and MTP is intentionally
 out of scope until the ordinary path has independent quality and latency evidence.
+Production preflight currently pins MLX to the conservative `incremental` frontier with `full`
+logit materialization; batching and selective transfer remain explicit benchmark options until a
+pinned production model has independent parity evidence.
 
 ### `ConstrainedGeneration` — the decoding loop ✅(multi-branch)
 `ConstrainedGenerationEngine: CompletionGenerating` performs real constrained decoding (M5,

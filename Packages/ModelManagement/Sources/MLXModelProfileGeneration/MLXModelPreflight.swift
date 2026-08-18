@@ -42,6 +42,14 @@ public struct PreparedMLXModel {
 /// KeyType's hot decoder. It is intentionally the last setup gate: a downloaded directory is never
 /// selectable until hashes, tokenizer identity, FIM markers, profile, and a small inference run pass.
 public enum MLXModelPreflight {
+    /// Production remains on the proven hybrid-cache path. Packed batching is retained as an
+    /// explicit benchmark/runtime option until a pinned production model has independent parity
+    /// evidence; catalog capability metadata must not silently change this choice.
+    static let productionRuntimeOptions = MLXRuntimeOptions(
+        frontierStrategy: .incremental,
+        logitMaterialization: .full
+    )
+
     public enum PreflightError: Error, Equatable, CustomStringConvertible {
         case tokenizerDigestMismatch(expected: String, found: String)
         case missingFIMMarker(String)
@@ -72,15 +80,9 @@ public enum MLXModelPreflight {
         )
         let bundleValidationMilliseconds = elapsedMilliseconds(since: validationStart)
 
-        // Current Qwen 3.5 MLX bundles expose a hybrid recurrent cache. Keep production setup on
-        // the conservative incremental/full path; benchmark-only defaults may still exercise
-        // selective transfer and batching explicitly.
-        let options: MLXRuntimeOptions = switch model.runtimeCapability {
-        case .hybridCacheSequential:
-            MLXRuntimeOptions(frontierStrategy: .incremental, logitMaterialization: .full)
-        case .kvCacheBatching:
-            MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .full)
-        }
+        // Keep production setup on the conservative incremental/full path. Benchmark-only runs
+        // may still exercise selective transfer and batching explicitly.
+        let options = Self.productionRuntimeOptions
         let modelLoadStart = DispatchTime.now().uptimeNanoseconds
         let runtime = try await MLXModelLoader.load(
             modelDirectory: directory,

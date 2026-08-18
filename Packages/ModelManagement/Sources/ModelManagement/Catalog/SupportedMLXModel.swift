@@ -79,8 +79,9 @@ public enum MLXModelProvenance: Equatable, Sendable {
     }
 }
 
-/// Capability classification used by model management to choose safe production
-/// runtime options without making the MLX runtime's global defaults aggressive.
+/// Capability classification used by benchmarks and future parity gates. Production preflight
+/// always uses the conservative incremental/full path, so this metadata cannot silently enable
+/// packed batching for a catalog model.
 public enum MLXRuntimeCapability: String, Codable, Equatable, Sendable {
     /// Current Qwen 3.5 bundles expose a hybrid cache. Packed-row batching is not
     /// safe for these bundles, and selective logits currently has no proven benefit.

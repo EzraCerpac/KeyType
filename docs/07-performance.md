@@ -98,6 +98,10 @@ for cache layouts that pass the capability gate. Qwen 3.5's hybrid Mamba cache c
 to incremental rows because a packed call changes near-tied candidates; the benchmark records that
 fallback instead of claiming unsupported batching.
 
+The production MLX preflight deliberately uses `incremental+full` for the pinned Qwen bundles.
+`batched` and `selective` are benchmark-only strategies until a pinned production model has
+independent output-parity evidence.
+
 ## Numerical-correctness envelope (don't chase phantom "bugs")
 
 The hybrid Gated-Delta-Net model is **not bit-identical** between chunk-size-1 and chunk-size-N

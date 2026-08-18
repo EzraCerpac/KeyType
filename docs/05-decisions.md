@@ -141,6 +141,7 @@ row here.**
 | 119 | Gate MLX selective transfer and device batching by parity | model-runtime/performance |
 | 120 | Make MLX optimization evidence inspectable in the benchmark rows | benchmark/model-runtime |
 | 121 | Treat current MLX conversions as explicit experimental choices | model-runtime/model-management |
+| 123 | Keep packed MLX batching benchmark-only in production preflight | model-runtime/performance |
 
 ---
 
@@ -3730,3 +3731,17 @@ text. Both are now closed:
 - Consequences: A newly selected MLX model avoids duplicate preflight, readiness means the first
   generation path has been initialized, and startup reporting can distinguish real work from work
   merely moved earlier. GGUF remains the default and keeps its existing asynchronous warm-up.
+
+## ADR-123 — Keep packed MLX batching benchmark-only in production preflight
+
+- Date: 2026-08-18
+- Status: accepted
+- Context: The MLX runtime contains an explicit packed-row batching strategy and the catalog carries
+  capability metadata for future parity gates. The pinned Qwen conversions remain hybrid-cache
+  models whose production quality and cache-row parity do not justify selecting that strategy.
+- Decision: Production preflight always constructs MLX runtimes with `incremental` frontier reuse
+  and `full` logit materialization. `batched` and `selective` remain available only to explicit
+  benchmark configurations; catalog capability metadata cannot silently change production setup.
+- Consequences: The shipped MLX path has one conservative, auditable runtime configuration while
+  benchmark work can continue to exercise deferred optimizations. A future production switch needs
+  a new decision backed by pinned-model output parity and quality evidence.

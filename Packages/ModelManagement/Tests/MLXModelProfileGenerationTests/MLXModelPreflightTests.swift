@@ -11,6 +11,13 @@ final class MLXModelPreflightTests: XCTestCase {
         ("KEYTYPE_MLX_4B_MODEL_DIR", "Qwen3.5-4B-MLX-4bit"),
     ]
 
+    func testProductionPreflightAlwaysUsesIncrementalFullOptions() {
+        XCTAssertEqual(
+            MLXModelPreflight.productionRuntimeOptions,
+            MLXRuntimeOptions(frontierStrategy: .incremental, logitMaterialization: .full)
+        )
+    }
+
     func testDeterministicPreflightFailureRequiresBundleDiscard() {
         XCTAssertTrue(MLXModelPreflight.isDeterministicArtifactFailure(
             MLXModelPreflight.PreflightError.missingFIMMarker("<|fim_middle|>")
