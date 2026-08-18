@@ -535,7 +535,9 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
         let output = model(input, cache: batchedCache, state: nil)
         try Task.checkCancellation()
         metrics.recordCancellationCheck(at: .materialization)
-        guard output.state == nil else { return nil }
+        guard output.state == nil,
+              hasExpectedBatchedLogitShape(output.logits, rowCount: expansions.count)
+        else { return nil }
         eval(output.logits, batchedCache)
 
         var next: [[Int32]: MLXBranchCache] = [:]
@@ -750,7 +752,9 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
         let output = model(input, cache: batchedCache, state: nil)
         try Task.checkCancellation()
         metrics.recordCancellationCheck(at: .materialization)
-        guard output.state == nil else { return nil }
+        guard output.state == nil,
+              hasExpectedBatchedLogitShape(output.logits, rowCount: expansions.count)
+        else { return nil }
         eval(output.logits, batchedCache)
 
         var next: [[Int32]: MLXBranchCache] = [:]
@@ -795,6 +799,13 @@ public actor MLXLocalModelRuntime: SelectiveLogitRuntime, RuntimeMetricsProvidin
             result.append(batched)
         }
         return result
+    }
+
+    private func hasExpectedBatchedLogitShape(_ logits: MLXArray, rowCount: Int) -> Bool {
+        logits.ndim == 3
+            && logits.dim(0) == rowCount
+            && logits.dim(1) == 1
+            && logits.dim(2) == metadata.vocabularySize
     }
 
     private func supportsDeviceBatch(_ parents: [MLXBranchCache]) -> Bool {

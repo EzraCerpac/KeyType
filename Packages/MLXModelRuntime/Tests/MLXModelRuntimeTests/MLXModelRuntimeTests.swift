@@ -292,20 +292,31 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertEqual(selected[0].candidateLogits.count, 2)
         XCTAssertFalse(selected[0].representedCompleteCandidateSet)
 
-        let full = try await selective.selectLogitsBatch(
-            anchor: anchor,
-            suffixes: [[]],
-            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        let reference = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .reference,
+                logitMaterialization: .full
+            )
         )
-        XCTAssertEqual(full[0].candidateLogits.count, runtime.metadata.vocabularySize)
-        XCTAssertTrue(full[0].representedCompleteCandidateSet)
+        addTeardownBlock { await reference.shutdown() }
+        let expected = try await reference.anchoredLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]]
+        )
 
         let fullBatch = try await runtime.anchoredLogitsBatch(
             anchor: anchor,
             suffixes: [[]]
         )
-        XCTAssertEqual(fullBatch.count, 1)
-        XCTAssertEqual(fullBatch[0].count, runtime.metadata.vocabularySize)
+        XCTAssertEqual(fullBatch, expected)
+
+        let full = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+        XCTAssertEqual(full[0].candidateLogits, expected[0])
+        XCTAssertTrue(full[0].representedCompleteCandidateSet)
     }
 
     func testSelectiveTieProbeExpandsWithoutFullVocabularyTransfer() async throws {
@@ -649,6 +660,54 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertEqual(metrics.anchorTokenPositions, 1)
         XCTAssertEqual(metrics.branchTokenPositions, 4)
         XCTAssertEqual(metrics.batchedFrontierFallbacks, 0)
+    }
+
+    func testDeviceBatchingFallsBackWhenModelReturnsMalformedLogitShape() async throws {
+        for mode in [
+            MalformedBatchedOutputLanguageModel.Mode.wrongRows,
+            .wrongVocabulary
+        ] {
+            let runtime = makeMalformedBatchedRuntime(mode: mode)
+            addTeardownBlock { await runtime.shutdown() }
+            let selective: any SelectiveLogitRuntime = runtime
+            let anchor = [TokenID(1)]
+
+            _ = try await selective.selectLogitsBatch(
+                anchor: anchor,
+                suffixes: [[]],
+                requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+            )
+            let actual = try await selective.selectLogitsBatch(
+                anchor: anchor,
+                suffixes: [[2], [3]],
+                requests: [
+                    RuntimeLogitRequest(selection: .fullVocabulary),
+                    RuntimeLogitRequest(selection: .fullVocabulary)
+                ]
+            )
+
+            let reference = makeSyntheticRuntime(
+                options: MLXRuntimeOptions(
+                    frontierStrategy: .reference,
+                    logitMaterialization: .full
+                )
+            )
+            addTeardownBlock { await reference.shutdown() }
+            let referenceSelective: any SelectiveLogitRuntime = reference
+            let expected = try await referenceSelective.selectLogitsBatch(
+                anchor: anchor,
+                suffixes: [[2], [3]],
+                requests: [
+                    RuntimeLogitRequest(selection: .fullVocabulary),
+                    RuntimeLogitRequest(selection: .fullVocabulary)
+                ]
+            )
+
+            XCTAssertEqual(actual, expected, "mode: \(mode)")
+            let metrics = await runtime.metricsSnapshot()
+            XCTAssertEqual(metrics.batchedFrontierHits, 0, "mode: \(mode)")
+            XCTAssertEqual(metrics.batchedFrontierFallbacks, 1, "mode: \(mode)")
+        }
     }
 
     func testIncrementalFrontierDepth4AndDepth8PreserveParityAndCutBranchWork() async throws {
@@ -1101,6 +1160,26 @@ final class MLXModelRuntimeTests: XCTestCase {
         )
     }
 
+    private func makeMalformedBatchedRuntime(
+        mode: MalformedBatchedOutputLanguageModel.Mode
+    ) -> MLXLocalModelRuntime {
+        let context = ModelContext(
+            configuration: ModelConfiguration(id: "synthetic-malformed-batch"),
+            model: MalformedBatchedOutputLanguageModel(vocabularySize: 8, mode: mode),
+            processor: StandInUserInputProcessor(),
+            tokenizer: SyntheticMLXTokenizer(vocabularySize: 8)
+        )
+        return MLXLocalModelRuntime(
+            context: context,
+            contextLength: 128,
+            family: "synthetic-malformed-batch",
+            options: MLXRuntimeOptions(
+                frontierStrategy: .batched,
+                logitMaterialization: .full
+            )
+        )
+    }
+
     private func makeSyntheticTieRuntime(tiedTokenCount: Int) -> MLXLocalModelRuntime {
         let vocabularySize = 1_000
         let context = ModelContext(
@@ -1332,6 +1411,55 @@ private final class ThrowingSyntheticKVOnlyLanguageModel: SyntheticKVOnlyLanguag
             throw SyntheticRuntimeError.injectedFailure
         }
         return try super.prepare(input, cache: cache, windowSize: windowSize)
+    }
+}
+
+private final class MalformedBatchedOutputLanguageModel: SyntheticKVOnlyLanguageModel {
+    enum Mode {
+        case wrongRows
+        case wrongVocabulary
+    }
+
+    private let mode: Mode
+
+    init(vocabularySize: Int, mode: Mode) {
+        self.mode = mode
+        super.init(vocabularySize: vocabularySize)
+    }
+
+    override func callAsFunction(
+        _ input: LMInput.Text,
+        cache: [any KVCache]?,
+        state: LMOutput.State?
+    ) -> LMOutput {
+        let tokens = input.tokens
+        let batch = tokens.dim(0)
+        guard batch > 1 else {
+            return super.callAsFunction(input, cache: cache, state: state)
+        }
+        if let cache, !cache.isEmpty {
+            let sequence = tokens.dim(1)
+            let keys = MLXArray.zeros([batch, 1, sequence, 1])
+            _ = cache[0].update(keys: keys, values: keys)
+        }
+        switch mode {
+        case .wrongRows:
+            let rows = batch - 1
+            let values = tokens[.ellipsis, -1].asArray(Int32.self).prefix(rows).flatMap { token in
+                (0..<vocabularySize).map { candidate in
+                    Float((Int(token) + candidate) % vocabularySize)
+                }
+            }
+            return LMOutput(logits: MLXArray(values).reshaped([rows, 1, vocabularySize]))
+        case .wrongVocabulary:
+            let width = vocabularySize - 1
+            let values = tokens[.ellipsis, -1].asArray(Int32.self).flatMap { token in
+                (0..<width).map { candidate in
+                    Float((Int(token) + candidate) % vocabularySize)
+                }
+            }
+            return LMOutput(logits: MLXArray(values).reshaped([batch, 1, width]))
+        }
     }
 }
 
