@@ -23,6 +23,8 @@ public struct BenchmarkModelInfo: Codable, Equatable {
     public var decodingConfiguration: String?
     public var datasetIdentity: String?
     public var sourceRevision: String?
+    public var toolchain: String?
+    public var dependencyRevision: String?
     public var environment: [String: String]?
 
     public init(
@@ -42,6 +44,8 @@ public struct BenchmarkModelInfo: Codable, Equatable {
         decodingConfiguration: String? = nil,
         datasetIdentity: String? = nil,
         sourceRevision: String? = nil,
+        toolchain: String? = nil,
+        dependencyRevision: String? = nil,
         environment: [String: String]? = nil
     ) {
         self.identifier = identifier
@@ -60,6 +64,8 @@ public struct BenchmarkModelInfo: Codable, Equatable {
         self.decodingConfiguration = decodingConfiguration
         self.datasetIdentity = datasetIdentity
         self.sourceRevision = sourceRevision
+        self.toolchain = toolchain
+        self.dependencyRevision = dependencyRevision
         self.environment = environment
     }
 
@@ -67,7 +73,7 @@ public struct BenchmarkModelInfo: Codable, Equatable {
         case identifier, filename, path, family, quantization, backend, runtimeVariant
         case modelRevision, tokenizerDigest, artifactSHA256, maxPromptTokens
         case provenanceVerified, prewarm, decodingConfiguration, datasetIdentity
-        case sourceRevision, environment
+        case sourceRevision, toolchain, dependencyRevision, environment
     }
 
     public init(from decoder: Decoder) throws {
@@ -88,6 +94,8 @@ public struct BenchmarkModelInfo: Codable, Equatable {
         decodingConfiguration = try values.decodeIfPresent(String.self, forKey: .decodingConfiguration)
         datasetIdentity = try values.decodeIfPresent(String.self, forKey: .datasetIdentity)
         sourceRevision = try values.decodeIfPresent(String.self, forKey: .sourceRevision)
+        toolchain = try values.decodeIfPresent(String.self, forKey: .toolchain)
+        dependencyRevision = try values.decodeIfPresent(String.self, forKey: .dependencyRevision)
         environment = try values.decodeIfPresent([String: String].self, forKey: .environment)
     }
 }
@@ -126,6 +134,8 @@ public struct BenchmarkRowResult: Codable, Equatable {
     public var decodingConfiguration: String?
     public var datasetIdentity: String?
     public var sourceRevision: String?
+    public var toolchain: String?
+    public var dependencyRevision: String?
     public var environment: [String: String]?
     public var promptTokenCount: Int
     public var candidateCount: Int
@@ -200,6 +210,8 @@ public struct BenchmarkRowResult: Codable, Equatable {
         self.decodingConfiguration = modelInfo.decodingConfiguration
         self.datasetIdentity = modelInfo.datasetIdentity
         self.sourceRevision = modelInfo.sourceRevision
+        self.toolchain = modelInfo.toolchain
+        self.dependencyRevision = modelInfo.dependencyRevision
         self.environment = modelInfo.environment
         self.promptTokenCount = promptTokenCount
         self.candidateCount = candidateCount
@@ -229,7 +241,7 @@ public struct BenchmarkRowResult: Codable, Equatable {
         case scoreContribution, modelIdentifier, modelFilename, modelPath, modelFamily
         case quantization, backend, runtimeVariant, modelRevision, tokenizerDigest
         case artifactSHA256, maxPromptTokens, provenanceVerified, prewarm
-        case decodingConfiguration, datasetIdentity, sourceRevision, environment
+        case decodingConfiguration, datasetIdentity, sourceRevision, toolchain, dependencyRevision, environment
         case promptTokenCount, candidateCount, topCandidateText, topCandidateLogProbability
         case topCandidateTokenCount, topCandidateMeanLogProbability, topKCandidateTexts
         case shownText, suppressionReason, generationAttempted, promptBuildMs, generationMs
@@ -265,6 +277,8 @@ public struct BenchmarkRowResult: Codable, Equatable {
         decodingConfiguration = try values.decodeIfPresent(String.self, forKey: .decodingConfiguration)
         datasetIdentity = try values.decodeIfPresent(String.self, forKey: .datasetIdentity)
         sourceRevision = try values.decodeIfPresent(String.self, forKey: .sourceRevision)
+        toolchain = try values.decodeIfPresent(String.self, forKey: .toolchain)
+        dependencyRevision = try values.decodeIfPresent(String.self, forKey: .dependencyRevision)
         environment = try values.decodeIfPresent([String: String].self, forKey: .environment)
         promptTokenCount = try values.decode(Int.self, forKey: .promptTokenCount)
         candidateCount = try values.decode(Int.self, forKey: .candidateCount)
@@ -332,7 +346,10 @@ public final class ProductionCompletionEvaluator {
         await engine.shutdown()
     }
 
-    public func evaluate(_ benchmarkCase: KeyTypeBenchCase) async throws -> BenchmarkRowResult {
+    public func evaluate(
+        _ benchmarkCase: KeyTypeBenchCase,
+        onProvisionalVisibleText: (@Sendable (String) -> Void)? = nil
+    ) async throws -> BenchmarkRowResult {
         let totalStart = DispatchTime.now()
         if let metricsRuntime = runtime as? any RuntimeMetricsProviding {
             await metricsRuntime.resetRuntimeWorkMetrics()
@@ -425,7 +442,26 @@ public final class ProductionCompletionEvaluator {
         )
 
         let generationStart = DispatchTime.now()
-        let candidates = try await engine.completions(for: request)
+        let provisionalHandler: (@Sendable ([CompletionCandidate]) -> Void)?
+        if let onProvisionalVisibleText {
+            let filter = self.filter
+            provisionalHandler = { provisional in
+                guard let text = Self.visibleSuggestion(
+                    from: provisional.first,
+                    request: request,
+                    filter: filter
+                ).shownText else {
+                    return
+                }
+                onProvisionalVisibleText(text)
+            }
+        } else {
+            provisionalHandler = nil
+        }
+        let candidates = try await engine.completions(
+            for: request,
+            onProvisional: provisionalHandler
+        )
         let generationMs = elapsedMilliseconds(since: generationStart)
         let runtimeMetrics: RuntimeWorkMetrics?
         if let metricsRuntime = runtime as? any RuntimeMetricsProviding {
@@ -436,30 +472,7 @@ public final class ProductionCompletionEvaluator {
 
         let topK = Array(candidates.prefix(5)).map(\.text)
         let top = candidates.first
-        let visible: VisibleSuggestion
-        if let best = top {
-            if let shown = CompletionVisibleText.normalize(candidateText: best.text, request: request) {
-                let normalized = CompletionCandidate(
-                    id: best.id,
-                    text: shown,
-                    tokenIDs: best.tokenIDs,
-                    logProbability: best.logProbability,
-                    displayWidth: shown.count,
-                    mode: best.mode
-                )
-                var visibleRequest = request
-                visibleRequest.requiredPrefixBytes = []
-                if let reason = filter.suppressionReason(for: normalized, request: visibleRequest) {
-                    visible = VisibleSuggestion(shownText: nil, suppressionReason: String(describing: reason))
-                } else {
-                    visible = VisibleSuggestion(shownText: shown, suppressionReason: nil)
-                }
-            } else {
-                visible = VisibleSuggestion(shownText: nil, suppressionReason: "emptyAfterBoundary")
-            }
-        } else {
-            visible = VisibleSuggestion(shownText: nil, suppressionReason: "noCandidate")
-        }
+        let visible = Self.visibleSuggestion(from: top, request: request, filter: filter)
 
         let score = BenchmarkScorer.score(
             expected: benchmarkCase.expected,
@@ -498,6 +511,49 @@ public final class ProductionCompletionEvaluator {
     private struct VisibleSuggestion {
         var shownText: String?
         var suppressionReason: String?
+    }
+
+    /// Applies the same boundary normalization and final candidate filter used by evaluate.
+    /// Replay uses this seam for provisional candidates, so a provisional row cannot bypass the
+    /// production visibility policy.
+    public func visibleText(
+        for candidates: [CompletionCandidate],
+        request: CompletionRequest
+    ) -> String? {
+        Self.visibleSuggestion(from: candidates.first, request: request, filter: filter).shownText
+    }
+
+    private static func visibleSuggestion(
+        from candidate: CompletionCandidate?,
+        request: CompletionRequest,
+        filter: DefaultCandidateFilter
+    ) -> VisibleSuggestion {
+        guard let candidate else {
+            return VisibleSuggestion(shownText: nil, suppressionReason: "noCandidate")
+        }
+        guard let shown = CompletionVisibleText.normalize(
+            candidateText: candidate.text,
+            request: request
+        ) else {
+            return VisibleSuggestion(shownText: nil, suppressionReason: "emptyAfterBoundary")
+        }
+        let normalized = CompletionCandidate(
+            id: candidate.id,
+            text: shown,
+            tokenIDs: candidate.tokenIDs,
+            logProbability: candidate.logProbability,
+            displayWidth: shown.count,
+            mode: candidate.mode
+        )
+        var visibleRequest = request
+        visibleRequest.requiredPrefixBytes = []
+        if let reason = filter.suppressionReason(for: normalized, request: visibleRequest) {
+            return VisibleSuggestion(
+                shownText: nil,
+                suppressionReason: String(describing: reason)
+            )
+        }
+        return VisibleSuggestion(shownText: shown, suppressionReason: nil)
     }
 
     private func policySuppressionReason(for context: TextFieldContext) -> String? {

@@ -209,9 +209,10 @@ struct Run: AsyncParsableCommand {
         var allRows: [BenchmarkRowResult] = []
         let datasetIdentity = Self.datasetIdentity(for: cases)
         let sourceRevision = Self.sourceRevision(in: cwd)
+        let toolchain = Self.toolchainDescriptor()
+        let dependencyRevision = Self.dependencyRevision(in: cwd)
         let environment = [
-            "os": ProcessInfo.processInfo.operatingSystemVersionString,
-            "swift": ProcessInfo.processInfo.environment["SWIFT_VERSION"] ?? "unknown"
+            "os": ProcessInfo.processInfo.operatingSystemVersionString
         ]
         let decodingConfiguration = DecodingConfiguration(
             branchWidth: branchWidth,
@@ -302,6 +303,8 @@ struct Run: AsyncParsableCommand {
                 decodingConfiguration: decodingDescriptor,
                 datasetIdentity: datasetIdentity,
                 sourceRevision: sourceRevision,
+                toolchain: toolchain,
+                dependencyRevision: dependencyRevision,
                 environment: environment
             )
             let evaluator = ProductionCompletionEvaluator(
@@ -369,10 +372,12 @@ struct Run: AsyncParsableCommand {
                 artifactSHA256: try? ModelFileValidator.sha256Hex(of: modelURL),
                 maxPromptTokens: PromptBuilder.defaultMaxPromptTokens,
                 provenanceVerified: false,
-                prewarm: nil,
+                prewarm: false,
                 decodingConfiguration: decodingDescriptor,
                 datasetIdentity: datasetIdentity,
                 sourceRevision: sourceRevision,
+                toolchain: toolchain,
+                dependencyRevision: dependencyRevision,
                 environment: environment
             )
             let compatibilityStore = makeCompatibilityStore(for: cases)
@@ -473,11 +478,77 @@ struct Run: AsyncParsableCommand {
         return status.isEmpty ? head : "\(head)+dirty"
     }
 
+    private static func toolchainDescriptor() -> String? {
+        let xcode = processOutput(
+            executable: "/usr/bin/xcodebuild",
+            arguments: ["-version"]
+        )
+        let swift = processOutput(
+            executable: "/usr/bin/swift",
+            arguments: ["--version"]
+        )
+        let value = [xcode, swift]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " | ")
+        return value.isEmpty ? nil : value
+    }
+
+    /// Fingerprint every checked-in or package-local lockfile that can affect a package run.
+    /// The relative path is included so two lockfiles with identical bytes cannot silently
+    /// exchange meaning.
+    private static func dependencyRevision(in cwd: URL) -> String? {
+        var urls = [
+            cwd.appendingPathComponent(
+                "KeyType.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+            ),
+            cwd.appendingPathComponent(
+                "KeyType.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+            )
+        ]
+        let packagesURL = cwd.appendingPathComponent("Packages", isDirectory: true)
+        if let packageNames = try? FileManager.default.contentsOfDirectory(
+            at: packagesURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            urls += packageNames.map {
+                $0.appendingPathComponent("Package.resolved")
+            }
+        }
+
+        let existing = Array(Set(urls.filter {
+            FileManager.default.fileExists(atPath: $0.path)
+        })).sorted { $0.path < $1.path }
+        guard !existing.isEmpty else { return nil }
+
+        var hasher = SHA256()
+        for url in existing {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            let relative = url.path.replacingOccurrences(of: cwd.path + "/", with: "")
+            hasher.update(data: Data(relative.utf8))
+            hasher.update(data: Data([0]))
+            hasher.update(data: data)
+            hasher.update(data: Data([0]))
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func gitOutput(_ arguments: [String], in cwd: URL) -> String? {
+        processOutput(
+            executable: "/usr/bin/git",
+            arguments: ["-C", cwd.path] + arguments
+        )
+    }
+
+    private static func processOutput(
+        executable: String,
+        arguments: [String]
+    ) -> String? {
         let process = Process()
         let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = ["-C", cwd.path] + arguments
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }

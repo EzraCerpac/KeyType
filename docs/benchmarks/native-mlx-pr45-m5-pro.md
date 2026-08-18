@@ -1,4 +1,4 @@
-# Native MLX runtime: final PR benchmark evidence
+# Native MLX runtime: historical baseline and current acceptance status
 
 Date: 2026-08-18
 
@@ -11,7 +11,52 @@ Toolchain: Xcode 27.0 (27A5209h), Apple Swift 6.4
 Dependencies: `mlx-swift` 0.31.6, `mlx-swift-lm` 3.31.4
 Build: release
 
-## Scope and source identity
+> **PR status: draft; hard acceptance gate failed.** The large tables below are the historical
+> baseline captured before the current runtime changes. They are retained for comparison, but are
+> not valid final evidence for the current working tree. The 2026-08-18 gate rerun described next
+> stopped at exact packed-batch parity, as required by the acceptance plan.
+
+## Current hard-gate rerun
+
+Source: local JJ change stack ending at change `kuxzsqnlrmqs` (`perf: reuse prepared MLX
+model`). The pre-documentation working-source diff used for the runs had SHA-256
+`37299c82962d0ead7406df86f96cb360d64888c298540eb3f9cbe93e9c9cc695`. This stack has not been
+published because the hard gate failed.
+
+Release command shape:
+
+```sh
+KEYTYPE_MLX_MODEL_DIR="<model-directory>" \
+KEYTYPE_MLX_RUN_MATRIX=1 \
+KEYTYPE_MLX_MATRIX_ITERATIONS="<count>" \
+swift test -c release --package-path Packages/MLXModelRuntime \
+  --filter MLXModelRuntimeTests/testStrategyMatrixBenchmark
+```
+
+The pinned Qwen3.5 2B hybrid model preserves exact output only by taking the safe sequential
+fallback: zero batch hits and two fallbacks in the measured frontier. An experimental hybrid
+packed-cache path changed output and was removed. A pure-KV control isolated the failure from the
+Mamba cache: distinct tokens packed into one call changed row 1 while row 0 stayed exact. Reversing
+row order still left row 1 wrong, duplicate-token rows were exact, and the model output shape was
+the expected `[2, 1, 151936]`. The largest observed first-level logit difference was about `5.01`.
+
+| Candidate control and revision | Format | Iterations | Batch hits / fallbacks | Reference/incremental parity | Packed-batch parity | Result |
+| --- | --- | ---: | ---: | --- | --- | --- |
+| `mlx-community/Qwen2.5-0.5B-4bit@8b4323d` | 4-bit MLX | 3 | 2 / 0 | pass | fail | reject |
+| `mlx-community/Qwen2.5-3B-4bit@76ae310` | 4-bit MLX | 1 | 2 / 0 | pass | fail | reject |
+| `mlx-community/SmolLM-1.7B-4bit@c68751f` | 4-bit MLX | 1 | 2 / 0 | pass | fail | reject |
+| `mlx-community/Qwen2.5-0.5B-bf16@ef6b695` | BF16 MLX | 3 | 2 / 0 | top-set mismatch; argmax stable | fail | reject |
+
+These short control runs are diagnostic, not publishable latency or quality benchmarks. One sample
+cannot support p95 claims, and none of these models is authorized for the catalog. They show that
+changing only the model family or removing quantization does not presently satisfy the exact
+packed-batch gate.
+
+The safe implementation remains conservative and passes its Release suite: 32 tests passed, with
+8 expected live/benchmark skips. The full PR acceptance run, 30-minute soak, publication, and Codex
+review were intentionally not performed after this hard gate failed.
+
+## Historical baseline scope and source identity
 
 This artifact covers the complete public benchmark set used for the final native-MLX PR:
 

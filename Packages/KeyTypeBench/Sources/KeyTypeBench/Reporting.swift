@@ -1,5 +1,35 @@
 import Foundation
 
+/// The immutable run metadata that makes a benchmark report comparable. Rows keep these fields
+/// too, but the manifest carries one compact binding per model/runtime pair for quick inspection.
+public struct BenchmarkRunBinding: Codable, Equatable, Hashable {
+    public var modelIdentifier: String
+    public var modelFilename: String
+    public var backend: String?
+    public var runtimeVariant: String?
+    public var sourceRevision: String?
+    public var toolchain: String?
+    public var dependencyRevision: String?
+    public var datasetIdentity: String?
+    public var prewarm: Bool?
+    public var decodingConfiguration: String?
+    public var maxPromptTokens: Int?
+
+    public init(row: BenchmarkRowResult) {
+        modelIdentifier = row.modelIdentifier
+        modelFilename = row.modelFilename
+        backend = row.backend
+        runtimeVariant = row.runtimeVariant
+        sourceRevision = row.sourceRevision
+        toolchain = row.toolchain
+        dependencyRevision = row.dependencyRevision
+        datasetIdentity = row.datasetIdentity
+        prewarm = row.prewarm
+        decodingConfiguration = row.decodingConfiguration
+        maxPromptTokens = row.maxPromptTokens
+    }
+}
+
 public struct BenchmarkReportManifest: Codable, Equatable {
     public var schemaVersion: Int
     public var suite: BenchmarkSuite
@@ -9,16 +39,18 @@ public struct BenchmarkReportManifest: Codable, Equatable {
     public var aggregateCSVPath: String
     public var releaseBuildRequiredForLatency: Bool
     public var aggregates: [AggregateBenchmarkResult]
+    public var runBindings: [BenchmarkRunBinding]
 
     public init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = 2,
         suite: BenchmarkSuite,
         generatedAt: String,
         rowResultsPath: String,
         aggregateJSONPath: String,
         aggregateCSVPath: String,
         releaseBuildRequiredForLatency: Bool = true,
-        aggregates: [AggregateBenchmarkResult]
+        aggregates: [AggregateBenchmarkResult],
+        runBindings: [BenchmarkRunBinding] = []
     ) {
         self.schemaVersion = schemaVersion
         self.suite = suite
@@ -28,6 +60,7 @@ public struct BenchmarkReportManifest: Codable, Equatable {
         self.aggregateCSVPath = aggregateCSVPath
         self.releaseBuildRequiredForLatency = releaseBuildRequiredForLatency
         self.aggregates = aggregates
+        self.runBindings = runBindings
     }
 }
 
@@ -53,10 +86,21 @@ public enum BenchmarkReportWriter {
             rowResultsPath: rowsURL.path,
             aggregateJSONPath: aggregateJSONURL.path,
             aggregateCSVPath: aggregateCSVURL.path,
-            aggregates: aggregates
+            aggregates: aggregates,
+            runBindings: uniqueBindings(from: rows)
         )
         try writeJSON(manifest, to: outputDirectory.appendingPathComponent("manifest.json"))
         return manifest
+    }
+
+    private static func uniqueBindings(from rows: [BenchmarkRowResult]) -> [BenchmarkRunBinding] {
+        let bindings = rows.map(BenchmarkRunBinding.init(row:))
+        return Array(Set(bindings)).sorted {
+            if $0.modelIdentifier != $1.modelIdentifier {
+                return $0.modelIdentifier < $1.modelIdentifier
+            }
+            return ($0.runtimeVariant ?? "") < ($1.runtimeVariant ?? "")
+        }
     }
 
     private static func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
