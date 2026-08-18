@@ -108,9 +108,15 @@ final class ModelSetupCoordinator {
     private var mlxPreparationQueue = MLXPreparationQueue()
     private var mlxPreparationQueueTask: Task<Void, Never>?
     private var mlxPreparationTasks: [String: Task<Void, Never>] = [:]
+    /// Prepared runtimes can arrive after a selection is cancelled or be displaced by a newer
+    /// preflight. Keep their teardown serialized and owned by the coordinator so app shutdown can
+    /// wait for every runtime it released instead of leaving detached cleanup work behind.
+    private var mlxHandoffShutdownTask: Task<Void, Never>?
     private var mlxSelectionIntentModelID: String?
     private var ggufPreparationTasks: [String: Task<Void, Never>] = [:]
     private var ggufPreparationIdentities: [String: UUID] = [:]
+    private var importTask: Task<Void, Never>?
+    private var isShuttingDown = false
     /// The app delegate reloads the engine from `onModelReady`. Keep this idempotent when onboarding
     /// selects an installed bundle that refresh already validated: selection must not start another
     /// preflight or send a second reload signal for the same model.
@@ -130,6 +136,7 @@ final class ModelSetupCoordinator {
     }
 
     func refresh() {
+        guard !isShuttingDown else { return }
         downloads.refreshStates()
         mlxDownloads.refreshStates(catalog: mlxCatalog)
         for model in mlxCatalog where mlxDownloads.isInstalled(model) {
@@ -158,6 +165,11 @@ final class ModelSetupCoordinator {
     }
 
     func beginSetup(for model: DownloadableRuntimeModel) {
+        guard !isShuttingDown else { return }
+        // A GGUF setup/selection supersedes any MLX selection that is still preparing. Without
+        // clearing this intent, a late MLX preflight can publish `onModelReady` after the user has
+        // already switched back to GGUF and unexpectedly replace the selected model.
+        selectModel(filename: model.filename)
         if downloads.isInstalled(filename: model.filename) {
             prepareGGUF(model)
         } else {
@@ -166,6 +178,7 @@ final class ModelSetupCoordinator {
     }
 
     func beginSetup(for model: SupportedMLXModel) {
+        guard !isShuttingDown else { return }
         setMLXSelectionIntent(model.id)
         if mlxDownloads.isInstalled(model) {
             selectModel(model)
@@ -181,6 +194,7 @@ final class ModelSetupCoordinator {
     /// A ready bundle only needs the existing readiness callback so the app can reload once; an
     /// unvalidated installed bundle is queued with selection intent and validated exactly once.
     func selectModel(_ model: SupportedMLXModel) {
+        guard !isShuttingDown else { return }
         setMLXSelectionIntent(model.id)
         // Keep retrying the same installed model useful after a transient loader/profile failure.
         // The bundle manager still owns integrity failures (those bundles are discarded by the
@@ -194,6 +208,17 @@ final class ModelSetupCoordinator {
         } else {
             enqueueMLXPreparation(model)
         }
+    }
+
+    /// Record a model selection made through the settings picker. Only MLX selections retain the
+    /// asynchronous MLX preparation intent; selecting the default, a catalog GGUF, or an imported
+    /// GGUF must invalidate an older MLX intent before its preparation can publish.
+    func selectModel(filename: String?) {
+        mlxSelectionIntentModelID = Self.selectionIntentAfterModelSelection(
+            selectedModelFilename: filename,
+            currentSelectionIntentModelID: mlxSelectionIntentModelID,
+            mlxModelIDs: Set(mlxCatalog.map(\.id))
+        )
     }
 
     func cancel(_ model: DownloadableRuntimeModel) {
@@ -220,8 +245,63 @@ final class ModelSetupCoordinator {
         if mlxSelectionIntentModelID == model.id { setMLXSelectionIntent(nil) }
         if lastNotifiedMLXModelID == model.id { lastNotifiedMLXModelID = nil }
         mlxPreparationStates[model.id] = nil
-        Task { await PreparedMLXModelHandoff.shutdown(for: model.id) }
+        if let prepared = PreparedMLXModelHandoff.take(for: model.id) {
+            enqueueMLXHandoffShutdown(prepared)
+        }
         stopPreparationQueueIfIdle()
+    }
+
+    /// Release all coordinator-owned prepared runtimes before process teardown. The completion
+    /// controller owns the runtime it is actively loading, while this coordinator owns late or
+    /// displaced preflight results that have not crossed that handoff yet.
+    func shutdown() async {
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+
+        // Stop every producer before awaiting teardown. Download managers do not own model/GPU
+        // state, but their completion callbacks can start profile or preflight work, so disconnect
+        // them before cancellation. Clearing publication callbacks is the final barrier against a
+        // late task asking the completion controller to reload during application termination.
+        onModelReady = nil
+        onImportFailure = nil
+        downloads.onGGUFInstalled = nil
+        mlxDownloads.onBundleInstalled = nil
+        downloads.cancelAll()
+        for model in mlxCatalog { mlxDownloads.cancel(model) }
+
+        importTask?.cancel()
+        let pendingImportTask = importTask
+        importTask = nil
+
+        let ggufTasks = Array(ggufPreparationTasks.values)
+        ggufPreparationTasks.removeAll()
+        ggufPreparationIdentities.removeAll()
+        for task in ggufTasks { task.cancel() }
+
+        mlxPreparationQueueTask?.cancel()
+        let preparationQueueTask = mlxPreparationQueueTask
+        mlxPreparationQueueTask = nil
+        mlxPreparationQueue = MLXPreparationQueue()
+
+        let preparationTasks = Array(mlxPreparationTasks.values)
+        mlxPreparationTasks.removeAll()
+        for task in preparationTasks { task.cancel() }
+        await pendingImportTask?.value
+        for task in ggufTasks { await task.value }
+        await preparationQueueTask?.value
+        for task in preparationTasks { await task.value }
+
+        // A completed preflight may still be waiting for the completion controller to consume it.
+        // At termination there is no future consumer, so transfer every remaining handoff into the
+        // coordinator's tracked teardown queue before taking the final task snapshot.
+        for model in mlxCatalog {
+            if let prepared = PreparedMLXModelHandoff.take(for: model.id) {
+                enqueueMLXHandoffShutdown(prepared)
+            }
+        }
+        let pendingHandoffShutdown = mlxHandoffShutdownTask
+        mlxHandoffShutdownTask = nil
+        await pendingHandoffShutdown?.value
     }
 
     func pause(_ model: DownloadableRuntimeModel) {
@@ -241,13 +321,22 @@ final class ModelSetupCoordinator {
     }
 
     func importModel(from sourceURL: URL) {
+        guard !isShuttingDown, importTask == nil else { return }
+        // An imported GGUF is also a non-MLX selection. Clear any older MLX intent before the
+        // asynchronous copy/profile work starts so a late MLX preflight cannot win the race.
+        selectModel(filename: sourceURL.lastPathComponent)
         importState = .preparing(sourceURL.lastPathComponent)
-        Task { [weak self] in
+        importTask = Task { [weak self] in
             guard let self else { return }
+            defer { self.importTask = nil }
             do {
                 try await downloads.installLocalModel(from: sourceURL)
+                try Task.checkCancellation()
+                guard !isShuttingDown else { return }
                 guard let model = downloads.catalog.first(where: { $0.filename == sourceURL.lastPathComponent }) else {
                     try await ProfileGenerator.generateProfileIfNeeded(forModelFilename: sourceURL.lastPathComponent)
+                    try Task.checkCancellation()
+                    guard !isShuttingDown else { return }
                     onModelReady?(sourceURL.lastPathComponent)
                     importState = .idle
                     return
@@ -256,12 +345,15 @@ final class ModelSetupCoordinator {
                 importState = .idle
             } catch {
                 importState = .idle
-                onImportFailure?(error.localizedDescription)
+                if !Task.isCancelled, !isShuttingDown {
+                    onImportFailure?(error.localizedDescription)
+                }
             }
         }
     }
 
     private func prepareGGUF(_ model: DownloadableRuntimeModel) {
+        guard !isShuttingDown else { return }
         guard !isPreparing(profileStates[model.filename]) else { return }
         profileStates[model.filename] = .preparingProfile
         let identity = UUID()
@@ -280,7 +372,7 @@ final class ModelSetupCoordinator {
                     isCancelled: Task.isCancelled,
                     currentIdentity: self.ggufPreparationIdentities[model.filename],
                     expectedIdentity: identity
-                ) else { return }
+                ), !isShuttingDown else { return }
                 profileStates[model.filename] = .ready
                 onModelReady?(model.filename)
             } catch {
@@ -288,7 +380,7 @@ final class ModelSetupCoordinator {
                     isCancelled: Task.isCancelled,
                     currentIdentity: self.ggufPreparationIdentities[model.filename],
                     expectedIdentity: identity
-                ) else { return }
+                ), !isShuttingDown else { return }
                 profileStates[model.filename] = .failed(error.localizedDescription)
             }
         }
@@ -296,6 +388,7 @@ final class ModelSetupCoordinator {
     }
 
     private func enqueueMLXPreparation(_ model: SupportedMLXModel) {
+        guard !isShuttingDown else { return }
         if mlxPreparationTasks[model.id] != nil {
             return
         }
@@ -349,7 +442,7 @@ final class ModelSetupCoordinator {
                 )
                 if shouldSelect {
                     if let displaced = PreparedMLXModelHandoff.store(prepared, for: model.id) {
-                        Task { await MLXModelPreflight.shutdown(displaced) }
+                        enqueueMLXHandoffShutdown(displaced)
                     }
                 } else {
                     await MLXModelPreflight.shutdown(prepared)
@@ -393,6 +486,14 @@ final class ModelSetupCoordinator {
         mlxSelectionIntentModelID = modelID
     }
 
+    private func enqueueMLXHandoffShutdown(_ prepared: PreparedMLXModel) {
+        let previousShutdown = mlxHandoffShutdownTask
+        mlxHandoffShutdownTask = Task {
+            await previousShutdown?.value
+            await MLXModelPreflight.shutdown(prepared)
+        }
+    }
+
     nonisolated static func canRetryMLXPreparation(after state: SetupState?) -> Bool {
         if case .failed = state { return true }
         return false
@@ -405,6 +506,22 @@ final class ModelSetupCoordinator {
         modelID == currentSelectionIntentModelID
     }
 
+    nonisolated static func selectionIntentAfterModelSelection(
+        selectedModelFilename: String?,
+        currentSelectionIntentModelID: String?,
+        mlxModelIDs: Set<String>
+    ) -> String? {
+        guard let selectedModelFilename, mlxModelIDs.contains(selectedModelFilename) else {
+            return nil
+        }
+        // A direct picker change to another installed MLX model must replace, rather than retain,
+        // an older intent. The current value is accepted only to make the transition helper's
+        // contract explicit for the same-model case.
+        return selectedModelFilename == currentSelectionIntentModelID
+            ? currentSelectionIntentModelID
+            : selectedModelFilename
+    }
+
     nonisolated static func canPublishGGUFPreparation(
         isCancelled: Bool,
         currentIdentity: UUID?,
@@ -414,7 +531,7 @@ final class ModelSetupCoordinator {
     }
 
     private func notifyMLXModelReadyIfNeeded(_ modelID: String) {
-        guard lastNotifiedMLXModelID != modelID else { return }
+        guard !isShuttingDown, lastNotifiedMLXModelID != modelID else { return }
         lastNotifiedMLXModelID = modelID
         onModelReady?(modelID)
     }

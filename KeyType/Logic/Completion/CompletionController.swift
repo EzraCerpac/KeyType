@@ -608,7 +608,7 @@ final class CompletionController {
         let target = settings.selectedModelFilename ?? ModelContainer.defaultModelFilename
         if target == activeModelFilename, loadState == .ready || loadState == .loading {
             if let unused = PreparedMLXModelHandoff.take(for: target) {
-                Task { await MLXModelPreflight.shutdown(unused) }
+                enqueuePreparedMLXShutdown(unused)
             }
             return
         }
@@ -668,13 +668,28 @@ final class CompletionController {
             activeModelFilename = nil
         }
         if let activeTarget {
-            let previousShutdown = handoffShutdownTask
-            handoffShutdownTask = Task {
-                await previousShutdown?.value
-                await PreparedMLXModelHandoff.shutdown(for: activeTarget)
-            }
+            enqueuePreparedMLXShutdown(for: activeTarget)
         }
         reset()
+    }
+
+    /// Serialize disposal of a prepared runtime with any earlier handoff disposal. Reload can
+    /// consume a late duplicate handoff directly, so it must use the same tracked task as `stop()`
+    /// rather than creating an unobserved teardown task that can outlive app shutdown.
+    private func enqueuePreparedMLXShutdown(_ prepared: PreparedMLXModel) {
+        let previousShutdown = handoffShutdownTask
+        handoffShutdownTask = Task {
+            await previousShutdown?.value
+            await MLXModelPreflight.shutdown(prepared)
+        }
+    }
+
+    private func enqueuePreparedMLXShutdown(for modelID: String) {
+        let previousShutdown = handoffShutdownTask
+        handoffShutdownTask = Task {
+            await previousShutdown?.value
+            await PreparedMLXModelHandoff.shutdown(for: modelID)
+        }
     }
 
     /// Release the model/GPU resources before the app exits. Must complete before the process

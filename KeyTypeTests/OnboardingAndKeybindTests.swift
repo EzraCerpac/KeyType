@@ -116,6 +116,31 @@ struct OnboardingAndKeybindTests {
         ))
     }
 
+    @Test func nonMLXSelectionClearsPendingMLXIntent() {
+        let mlxModelIDs: Set<String> = ["model-mlx"]
+
+        #expect(ModelSetupCoordinator.selectionIntentAfterModelSelection(
+            selectedModelFilename: "model-mlx",
+            currentSelectionIntentModelID: "model-mlx",
+            mlxModelIDs: mlxModelIDs
+        ) == "model-mlx")
+        #expect(ModelSetupCoordinator.selectionIntentAfterModelSelection(
+            selectedModelFilename: "model.gguf",
+            currentSelectionIntentModelID: "model-mlx",
+            mlxModelIDs: mlxModelIDs
+        ) == nil)
+        #expect(ModelSetupCoordinator.selectionIntentAfterModelSelection(
+            selectedModelFilename: "other-model-mlx",
+            currentSelectionIntentModelID: "model-mlx",
+            mlxModelIDs: mlxModelIDs.union(["other-model-mlx"])
+        ) == "other-model-mlx")
+        #expect(ModelSetupCoordinator.selectionIntentAfterModelSelection(
+            selectedModelFilename: nil,
+            currentSelectionIntentModelID: "model-mlx",
+            mlxModelIDs: mlxModelIDs
+        ) == nil)
+    }
+
     @Test func cancelledOrStaleGGUFPreparationCannotPublish() {
         let current = UUID()
         #expect(ModelSetupCoordinator.canPublishGGUFPreparation(

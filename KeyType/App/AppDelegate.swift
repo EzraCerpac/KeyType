@@ -319,6 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         isTerminating = true
         Task { @MainActor in
+            await modelSetup.shutdown()
             await completion.shutdown()
             NSApp.reply(toApplicationShouldTerminate: true)
         }
