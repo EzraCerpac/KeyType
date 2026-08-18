@@ -345,6 +345,18 @@ final class CompletionController {
         }
     }
 
+    /// The MLX readiness warm-up intentionally exercises one bounded generation step. Keeping the
+    /// budget named makes it clear that `.ready` is published only after this work completes.
+    struct MLXWarmupBudget: Equatable, Sendable {
+        let maxCompletionTokens: Int
+        let maxDisplayWidth: Int
+    }
+
+    nonisolated static let mlxWarmupBudget = MLXWarmupBudget(
+        maxCompletionTokens: 1,
+        maxDisplayWidth: 8
+    )
+
     private let tracker: AccessibilityContextTracker
     private let compatibilityStore: AppCompatibilityStore
     private let settings: SettingsStore
@@ -368,6 +380,7 @@ final class CompletionController {
     private var promptBuilder = KeyTypeModuleGraph.makePromptBuilder()
     private var generationTask: Task<Void, Never>?
     private var modelLoadTask: Task<Void, Never>?
+    private var modelLoadCleanupTask: Task<Void, Never>?
     private var modelLoadGate = ModelLoadGate()
     private var generationGate = GenerationGate()
     private var debounceTask: Task<Void, Error>?
@@ -398,6 +411,7 @@ final class CompletionController {
     /// programmatic selection. Set synchronously on the main actor before each load suspends, so the
     /// second call sees the target already active and no-ops.
     private var activeModelFilename: String?
+    private var handoffShutdownTask: Task<Void, Never>?
 
     /// The completion currently shown as ghost text (the portion still ahead of the live caret).
     /// Nil when nothing is displayed. Exposed for the Tab acceptance controller / UI binding.
@@ -537,6 +551,13 @@ final class CompletionController {
                     adjustments: adjustments,
                     preparedMLX: preparedMLX
                 )
+                guard Self.canPublishReady(
+                    forModelFilename: modelFilename,
+                    didWarmUp: loaded.didWarmUp
+                ) else {
+                    await loaded.engine.shutdown()
+                    throw CompletionLoadError.warmupRequired
+                }
                 guard !Task.isCancelled,
                       self.modelLoadGate.accepts(
                           identity,
@@ -640,10 +661,18 @@ final class CompletionController {
         overlayCalibrationTask?.cancel()
         overlayCalibrationTask = nil
         overlayCalibrationInFlightKey = nil
+        let activeTarget = activeModelFilename
         if loadState == .loading {
             invalidateModelLoad()
             loadState = .idle
             activeModelFilename = nil
+        }
+        if let activeTarget {
+            let previousShutdown = handoffShutdownTask
+            handoffShutdownTask = Task {
+                await previousShutdown?.value
+                await PreparedMLXModelHandoff.shutdown(for: activeTarget)
+            }
         }
         reset()
     }
@@ -656,11 +685,17 @@ final class CompletionController {
     func shutdown() async {
         stop()
         invalidateModelLoad()
+        let pendingModelLoadCleanup = modelLoadCleanupTask
+        modelLoadCleanupTask = nil
+        await pendingModelLoadCleanup?.value
         warmupTask?.cancel()
         overlayCalibrationTask?.cancel()
         overlayCalibrationTask = nil
         lastGenerationLatencyMs = nil
         loadState = .idle
+        let pendingHandoffShutdown = handoffShutdownTask
+        handoffShutdownTask = nil
+        await pendingHandoffShutdown?.value
         let activeTarget = activeModelFilename
         activeModelFilename = nil
         if let activeTarget,
@@ -675,7 +710,14 @@ final class CompletionController {
 
     private func invalidateModelLoad() {
         modelLoadGate.invalidate()
-        modelLoadTask?.cancel()
+        if let modelLoadTask {
+            modelLoadTask.cancel()
+            let previousCleanup = modelLoadCleanupTask
+            modelLoadCleanupTask = Task {
+                await previousCleanup?.value
+                await modelLoadTask.value
+            }
+        }
         modelLoadTask = nil
     }
 
@@ -2318,6 +2360,13 @@ final class CompletionController {
             ?? PromptBuilder.defaultMaxPromptTokens
     }
 
+    nonisolated static func canPublishReady(
+        forModelFilename modelFilename: String,
+        didWarmUp: Bool
+    ) -> Bool {
+        MLXModelCatalog.model(id: modelFilename) == nil || didWarmUp
+    }
+
     /// Builds the runtime + profile + engine. Marked `nonisolated` so the heavy ~0.3 s model load
     /// runs off the main actor (the call site `await`s it from a `Task`) rather than hitching the
     /// UI. Inlined here — rather than via `KeyTypeModuleGraph`, whose helpers are main-actor
@@ -2335,58 +2384,64 @@ final class CompletionController {
             } else {
                 prepared = try await MLXModelPreflight.prepare(model)
             }
-            let preset = model.tuningPreset
-            let configuration = DecodingConfiguration(
-                topK: preset.topK,
-                topP: preset.topP,
-                temperature: preset.temperature,
-                branchWidth: preset.branchWidth,
-                relativeCutoff: preset.relativeCutoff + adjustments.relativeCutoffDelta,
-                minBranchProbability: preset.minimumBranchProbability * adjustments.minBranchProbabilityScale,
-                enableFillInMiddle: preset.enableFillInMiddle,
-                fimMaxPrefixTokens: preset.fimMaxPrefixTokens,
-                fimMaxSuffixTokens: preset.fimMaxSuffixTokens
-            )
-            let engine = ConstrainedGenerationEngine(
-                runtime: prepared.runtime,
-                profile: prepared.profile,
-                compatibilityStore: compatibilityStore,
-                configuration: configuration,
-                wordRecognizer: SystemWordRecognizer()
-            )
-            let promptBuilder = KeyTypeModuleGraph.makePromptBuilder(
-                tokenizer: prepared.runtime.tokenizer,
-                maxPromptTokens: Self.promptLimit(forModelFilename: modelFilename)
-            )
-            let warmupContext = TextFieldContext(
-                beforeCursor: "The",
-                target: AppTarget(bundleIdentifier: "com.pattonium.KeyType", appName: "KeyType"),
-                detectedLanguage: "en"
-            )
-            let warmupRequest = CompletionRequest(
-                context: warmupContext,
-                prompt: promptBuilder.buildPrompt(context: warmupContext).prompt,
-                mode: .prose,
-                maxCompletionTokens: 1,
-                maxDisplayWidth: 8
-            )
-            let warmupStart = DispatchTime.now().uptimeNanoseconds
+            var engine: ConstrainedGenerationEngine?
             do {
-                try await engine.warmUp(for: warmupRequest)
+                let preset = model.tuningPreset
+                let configuration = DecodingConfiguration(
+                    topK: preset.topK,
+                    topP: preset.topP,
+                    temperature: preset.temperature,
+                    branchWidth: preset.branchWidth,
+                    relativeCutoff: preset.relativeCutoff + adjustments.relativeCutoffDelta,
+                    minBranchProbability: preset.minimumBranchProbability * adjustments.minBranchProbabilityScale,
+                    enableFillInMiddle: preset.enableFillInMiddle,
+                    fimMaxPrefixTokens: preset.fimMaxPrefixTokens,
+                    fimMaxSuffixTokens: preset.fimMaxSuffixTokens
+                )
+                let builtEngine = ConstrainedGenerationEngine(
+                    runtime: prepared.runtime,
+                    profile: prepared.profile,
+                    compatibilityStore: compatibilityStore,
+                    configuration: configuration,
+                    wordRecognizer: SystemWordRecognizer()
+                )
+                engine = builtEngine
+                let promptBuilder = KeyTypeModuleGraph.makePromptBuilder(
+                    tokenizer: prepared.runtime.tokenizer,
+                    maxPromptTokens: Self.promptLimit(forModelFilename: modelFilename)
+                )
+                let warmupContext = TextFieldContext(
+                    beforeCursor: "The",
+                    target: AppTarget(bundleIdentifier: "com.pattonium.KeyType", appName: "KeyType"),
+                    detectedLanguage: "en"
+                )
+                let warmupRequest = CompletionRequest(
+                    context: warmupContext,
+                    prompt: promptBuilder.buildPrompt(context: warmupContext).prompt,
+                    mode: .prose,
+                    maxCompletionTokens: Self.mlxWarmupBudget.maxCompletionTokens,
+                    maxDisplayWidth: Self.mlxWarmupBudget.maxDisplayWidth
+                )
+                let warmupStart = DispatchTime.now().uptimeNanoseconds
+                try await builtEngine.warmUp(for: warmupRequest)
+                let warmupMilliseconds = Double(
+                    DispatchTime.now().uptimeNanoseconds - warmupStart
+                ) / 1_000_000
+                return LoadedEngine(
+                    engine: builtEngine,
+                    promptBuilder: promptBuilder,
+                    didWarmUp: true,
+                    preflightTimings: prepared.timings,
+                    warmupMilliseconds: warmupMilliseconds
+                )
             } catch {
-                await engine.shutdown()
+                if let engine {
+                    await engine.shutdown()
+                } else {
+                    await MLXModelPreflight.shutdown(prepared)
+                }
                 throw error
             }
-            let warmupMilliseconds = Double(
-                DispatchTime.now().uptimeNanoseconds - warmupStart
-            ) / 1_000_000
-            return LoadedEngine(
-                engine: engine,
-                promptBuilder: promptBuilder,
-                didWarmUp: true,
-                preflightTimings: prepared.timings,
-                warmupMilliseconds: warmupMilliseconds
-            )
         }
         let modelURL = try ModelContainer.modelURL(filename: modelFilename)
         guard ModelContainer.modelExists(at: modelURL) else {
@@ -2445,11 +2500,14 @@ final class CompletionController {
 
     enum CompletionLoadError: Error, CustomStringConvertible {
         case modelMissing(String)
+        case warmupRequired
 
         var description: String {
             switch self {
             case let .modelMissing(name):
                 return "Model file '\(name)' not found in Application Support/KeyType/Models"
+            case .warmupRequired:
+                return "Completion engine warm-up did not complete before readiness publication"
             }
         }
     }

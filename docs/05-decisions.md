@@ -141,6 +141,7 @@ row here.**
 | 119 | Gate MLX selective transfer and device batching by parity | model-runtime/performance |
 | 120 | Make MLX optimization evidence inspectable in the benchmark rows | benchmark/model-runtime |
 | 121 | Treat current MLX conversions as explicit experimental choices | model-runtime/model-management |
+| 122 | Transfer selected MLX preflight ownership and warm before readiness | model-runtime/model-management |
 | 123 | Keep packed MLX batching benchmark-only in production preflight | model-runtime/performance |
 
 ---

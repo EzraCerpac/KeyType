@@ -45,6 +45,11 @@ enum PreparedMLXModelHandoff {
     static func take(for modelID: String) -> PreparedMLXModel? {
         storage.take(for: modelID)
     }
+
+    static func shutdown(for modelID: String) async {
+        guard let prepared = storage.take(for: modelID) else { return }
+        await MLXModelPreflight.shutdown(prepared)
+    }
 }
 
 @MainActor
@@ -76,7 +81,6 @@ final class ModelSetupCoordinator {
     private var mlxPreparationStates: [String: SetupState] = [:]
     struct MLXPreparationRequest {
         let model: SupportedMLXModel
-        var selectWhenReady: Bool
     }
 
     struct MLXPreparationQueue {
@@ -86,10 +90,7 @@ final class ModelSetupCoordinator {
 
         @discardableResult
         mutating func enqueue(_ request: MLXPreparationRequest) -> Bool {
-            if let index = requests.firstIndex(where: { $0.model.id == request.model.id }) {
-                requests[index].selectWhenReady = requests[index].selectWhenReady || request.selectWhenReady
-                return false
-            }
+            if requests.contains(where: { $0.model.id == request.model.id }) { return false }
             requests.append(request)
             return true
         }
@@ -107,7 +108,9 @@ final class ModelSetupCoordinator {
     private var mlxPreparationQueue = MLXPreparationQueue()
     private var mlxPreparationQueueTask: Task<Void, Never>?
     private var mlxPreparationTasks: [String: Task<Void, Never>] = [:]
-    private var mlxSelectionWhenReady: Set<String> = []
+    private var mlxSelectionIntentModelID: String?
+    private var ggufPreparationTasks: [String: Task<Void, Never>] = [:]
+    private var ggufPreparationIdentities: [String: UUID] = [:]
     /// The app delegate reloads the engine from `onModelReady`. Keep this idempotent when onboarding
     /// selects an installed bundle that refresh already validated: selection must not start another
     /// preflight or send a second reload signal for the same model.
@@ -130,7 +133,7 @@ final class ModelSetupCoordinator {
         downloads.refreshStates()
         mlxDownloads.refreshStates(catalog: mlxCatalog)
         for model in mlxCatalog where mlxDownloads.isInstalled(model) {
-            enqueueMLXPreparation(model, selectWhenReady: false)
+            enqueueMLXPreparation(model)
         }
     }
 
@@ -163,6 +166,7 @@ final class ModelSetupCoordinator {
     }
 
     func beginSetup(for model: SupportedMLXModel) {
+        setMLXSelectionIntent(model.id)
         if mlxDownloads.isInstalled(model) {
             selectModel(model)
         } else {
@@ -177,11 +181,12 @@ final class ModelSetupCoordinator {
     /// A ready bundle only needs the existing readiness callback so the app can reload once; an
     /// unvalidated installed bundle is queued with selection intent and validated exactly once.
     func selectModel(_ model: SupportedMLXModel) {
+        setMLXSelectionIntent(model.id)
         // Keep retrying the same installed model useful after a transient loader/profile failure.
         // The bundle manager still owns integrity failures (those bundles are discarded by the
         // preparation path), while a temporary runtime error can be retried without downloading
         // the model again.
-        if case .failed = mlxPreparationStates[model.id] {
+        if Self.canRetryMLXPreparation(after: mlxPreparationStates[model.id]) {
             mlxPreparationStates[model.id] = nil
         }
         if isFullyInstalled(model) {
@@ -193,6 +198,9 @@ final class ModelSetupCoordinator {
 
     func cancel(_ model: DownloadableRuntimeModel) {
         downloads.cancel(filename: model.filename)
+        ggufPreparationTasks[model.filename]?.cancel()
+        ggufPreparationTasks[model.filename] = nil
+        ggufPreparationIdentities[model.filename] = nil
         profileStates[model.filename] = nil
     }
 
@@ -209,9 +217,10 @@ final class ModelSetupCoordinator {
         mlxDownloads.cancel(model)
         mlxPreparationTasks[model.id]?.cancel()
         mlxPreparationQueue.removeAll { $0.model.id == model.id }
-        mlxSelectionWhenReady.remove(model.id)
+        if mlxSelectionIntentModelID == model.id { setMLXSelectionIntent(nil) }
         if lastNotifiedMLXModelID == model.id { lastNotifiedMLXModelID = nil }
         mlxPreparationStates[model.id] = nil
+        Task { await PreparedMLXModelHandoff.shutdown(for: model.id) }
         stopPreparationQueueIfIdle()
     }
 
@@ -255,28 +264,49 @@ final class ModelSetupCoordinator {
     private func prepareGGUF(_ model: DownloadableRuntimeModel) {
         guard !isPreparing(profileStates[model.filename]) else { return }
         profileStates[model.filename] = .preparingProfile
-        Task { [weak self] in
+        let identity = UUID()
+        ggufPreparationIdentities[model.filename] = identity
+        let task = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.ggufPreparationIdentities[model.filename] == identity {
+                    self.ggufPreparationTasks[model.filename] = nil
+                    self.ggufPreparationIdentities[model.filename] = nil
+                }
+            }
             do {
                 _ = try await ProfileGenerator.generateProfileIfNeeded(forModelFilename: model.filename)
+                guard Self.canPublishGGUFPreparation(
+                    isCancelled: Task.isCancelled,
+                    currentIdentity: self.ggufPreparationIdentities[model.filename],
+                    expectedIdentity: identity
+                ) else { return }
                 profileStates[model.filename] = .ready
                 onModelReady?(model.filename)
             } catch {
+                guard Self.canPublishGGUFPreparation(
+                    isCancelled: Task.isCancelled,
+                    currentIdentity: self.ggufPreparationIdentities[model.filename],
+                    expectedIdentity: identity
+                ) else { return }
                 profileStates[model.filename] = .failed(error.localizedDescription)
             }
         }
+        ggufPreparationTasks[model.filename] = task
     }
 
-    private func enqueueMLXPreparation(_ model: SupportedMLXModel, selectWhenReady: Bool = true) {
+    private func enqueueMLXPreparation(_ model: SupportedMLXModel) {
         if mlxPreparationTasks[model.id] != nil {
-            if selectWhenReady { mlxSelectionWhenReady.insert(model.id) }
             return
         }
         if case .ready = mlxPreparationStates[model.id] {
-            if selectWhenReady { notifyMLXModelReadyIfNeeded(model.id) }
+            if Self.shouldSelectPreparedMLX(
+                modelID: model.id,
+                currentSelectionIntentModelID: mlxSelectionIntentModelID
+            ) { notifyMLXModelReadyIfNeeded(model.id) }
             return
         }
-        guard mlxPreparationQueue.enqueue(.init(model: model, selectWhenReady: selectWhenReady)) else { return }
+        guard mlxPreparationQueue.enqueue(.init(model: model)) else { return }
         mlxPreparationStates[model.id] = .preparingProfile
         startPreparationQueueIfNeeded()
     }
@@ -305,25 +335,35 @@ final class ModelSetupCoordinator {
 
     private func prepareMLX(_ request: MLXPreparationRequest) async {
         let model = request.model
-        defer { mlxSelectionWhenReady.remove(model.id) }
         do {
             let prepared = try await MLXModelPreflight.prepare(model)
-            try Task.checkCancellation()
-            guard mlxPreparationStates[model.id] != nil else {
-                await MLXModelPreflight.shutdown(prepared)
-                return
-            }
-            let shouldSelect = request.selectWhenReady || mlxSelectionWhenReady.contains(model.id)
-            if shouldSelect {
-                if let displaced = PreparedMLXModelHandoff.store(prepared, for: model.id) {
-                    await MLXModelPreflight.shutdown(displaced)
+            do {
+                try Task.checkCancellation()
+                guard mlxPreparationStates[model.id] != nil else {
+                    await MLXModelPreflight.shutdown(prepared)
+                    return
                 }
-            } else {
+                let shouldSelect = Self.shouldSelectPreparedMLX(
+                    modelID: model.id,
+                    currentSelectionIntentModelID: mlxSelectionIntentModelID
+                )
+                if shouldSelect {
+                    if let displaced = PreparedMLXModelHandoff.store(prepared, for: model.id) {
+                        Task { await MLXModelPreflight.shutdown(displaced) }
+                    }
+                } else {
+                    await MLXModelPreflight.shutdown(prepared)
+                    guard mlxPreparationStates[model.id] != nil else { return }
+                }
+                mlxPreparationStates[model.id] = .ready
+                if shouldSelect {
+                    notifyMLXModelReadyIfNeeded(model.id)
+                }
+            } catch {
+                // `prepare` returns an owning runtime. Cancellation can arrive immediately after
+                // that await, so release it before the outer handler records the retryable state.
                 await MLXModelPreflight.shutdown(prepared)
-            }
-            mlxPreparationStates[model.id] = .ready
-            if shouldSelect {
-                notifyMLXModelReadyIfNeeded(model.id)
+                throw error
             }
         } catch is CancellationError {
             if mlxPreparationStates[model.id] != nil {
@@ -344,9 +384,33 @@ final class ModelSetupCoordinator {
     }
 
     private func clearFailedPreparationState(for model: SupportedMLXModel) {
-        if case .failed = mlxPreparationStates[model.id] {
+        if Self.canRetryMLXPreparation(after: mlxPreparationStates[model.id]) {
             mlxPreparationStates[model.id] = nil
         }
+    }
+
+    private func setMLXSelectionIntent(_ modelID: String?) {
+        mlxSelectionIntentModelID = modelID
+    }
+
+    nonisolated static func canRetryMLXPreparation(after state: SetupState?) -> Bool {
+        if case .failed = state { return true }
+        return false
+    }
+
+    nonisolated static func shouldSelectPreparedMLX(
+        modelID: String,
+        currentSelectionIntentModelID: String?
+    ) -> Bool {
+        modelID == currentSelectionIntentModelID
+    }
+
+    nonisolated static func canPublishGGUFPreparation(
+        isCancelled: Bool,
+        currentIdentity: UUID?,
+        expectedIdentity: UUID
+    ) -> Bool {
+        !isCancelled && currentIdentity == expectedIdentity
     }
 
     private func notifyMLXModelReadyIfNeeded(_ modelID: String) {

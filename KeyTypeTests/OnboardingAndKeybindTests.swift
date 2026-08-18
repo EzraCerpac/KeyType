@@ -94,16 +94,45 @@ struct OnboardingAndKeybindTests {
             .welcome, .permissions, .model, .privacy, .keybinds, .predictions, .done
         ])
     }
-    @Test @MainActor func queuedMLXPreparationUpgradesSelectionIntent() {
+    @Test @MainActor func queuedMLXPreparationDeduplicatesTheSameModel() {
         let model = MLXModelCatalog.models[0]
         var queue = ModelSetupCoordinator.MLXPreparationQueue()
 
-        #expect(queue.enqueue(.init(model: model, selectWhenReady: false)) == true)
-        #expect(queue.enqueue(.init(model: model, selectWhenReady: true)) == false)
+        #expect(queue.enqueue(.init(model: model)) == true)
+        #expect(queue.enqueue(.init(model: model)) == false)
 
         let request = queue.removeFirst()
         #expect(request?.model.id == model.id)
-        #expect(request?.selectWhenReady == true)
+    }
+
+    @Test func onlyTheLatestMLXSelectionIntentCanPublish() {
+        #expect(!ModelSetupCoordinator.shouldSelectPreparedMLX(
+            modelID: "model-a",
+            currentSelectionIntentModelID: "model-b"
+        ))
+        #expect(ModelSetupCoordinator.shouldSelectPreparedMLX(
+            modelID: "model-b",
+            currentSelectionIntentModelID: "model-b"
+        ))
+    }
+
+    @Test func cancelledOrStaleGGUFPreparationCannotPublish() {
+        let current = UUID()
+        #expect(ModelSetupCoordinator.canPublishGGUFPreparation(
+            isCancelled: false,
+            currentIdentity: current,
+            expectedIdentity: current
+        ))
+        #expect(!ModelSetupCoordinator.canPublishGGUFPreparation(
+            isCancelled: true,
+            currentIdentity: current,
+            expectedIdentity: current
+        ))
+        #expect(!ModelSetupCoordinator.canPublishGGUFPreparation(
+            isCancelled: false,
+            currentIdentity: UUID(),
+            expectedIdentity: current
+        ))
     }
 
     @Test func preparedMLXHandoffTransfersOnlyTheMatchingModelOnce() {
@@ -122,6 +151,47 @@ struct OnboardingAndKeybindTests {
         #expect(handoff.store(9, for: "model-b") == 7)
         #expect(handoff.take(for: "model-a") == nil)
         #expect(handoff.take(for: "model-b") == 9)
+    }
+
+    @Test func transientMLXPreparationFailureIsRetryable() {
+        #expect(ModelSetupCoordinator.canRetryMLXPreparation(after: .failed("temporary loader error")))
+        #expect(!ModelSetupCoordinator.canRetryMLXPreparation(after: .ready))
+        #expect(!ModelSetupCoordinator.canRetryMLXPreparation(after: nil))
+    }
+
+    @Test func MLXReadinessWarmupUsesAOneStepBoundedBudget() {
+        #expect(CompletionController.mlxWarmupBudget == .init(
+            maxCompletionTokens: 1,
+            maxDisplayWidth: 8
+        ))
+        #expect(CompletionController.canPublishReady(
+            forModelFilename: "Qwen3.5-2B-MLX-4bit",
+            didWarmUp: true
+        ))
+        #expect(!CompletionController.canPublishReady(
+            forModelFilename: "Qwen3.5-2B-MLX-4bit",
+            didWarmUp: false
+        ))
+    }
+
+    @Test func sameModelRetryStartsANewLoadEpochAfterFailure() {
+        var gate = CompletionController.ModelLoadGate()
+        let failedLoad = gate.begin(target: "Qwen3.5-2B-MLX-4bit")
+        gate.invalidate()
+
+        let retry = gate.begin(target: "Qwen3.5-2B-MLX-4bit")
+
+        #expect(retry.epoch != failedLoad.epoch)
+        #expect(gate.accepts(
+            retry,
+            activeTarget: "Qwen3.5-2B-MLX-4bit",
+            isLoading: true
+        ))
+        #expect(!gate.accepts(
+            failedLoad,
+            activeTarget: "Qwen3.5-2B-MLX-4bit",
+            isLoading: true
+        ))
     }
 
     // MARK: - Onboarding model persistence
