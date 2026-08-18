@@ -12,8 +12,114 @@ struct GrammarCorrectionDetection {
 }
 
 @MainActor
+protocol CorrectionSpellChecker {
+    var availableLanguages: [String] { get }
+    var automaticallyIdentifiesLanguages: Bool { get set }
+
+    func checkSpelling(
+        of stringToCheck: String,
+        startingAt startingOffset: Int,
+        language: String?,
+        wrap wrapFlag: Bool,
+        inSpellDocumentWithTag tag: Int,
+        wordCount: UnsafeMutablePointer<Int>?
+    ) -> NSRange
+
+    func guesses(
+        forWordRange range: NSRange,
+        in string: String,
+        language: String?,
+        inSpellDocumentWithTag tag: Int
+    ) -> [String]?
+
+    func checkGrammar(
+        of stringToCheck: String,
+        startingAt startingOffset: Int,
+        language: String?,
+        wrap wrapFlag: Bool,
+        inSpellDocumentWithTag tag: Int,
+        details: AutoreleasingUnsafeMutablePointer<NSArray?>?
+    ) -> NSRange
+}
+
+@MainActor
+final class SystemCorrectionSpellChecker: CorrectionSpellChecker {
+    private let checker: NSSpellChecker
+
+    init(checker: NSSpellChecker = .shared) {
+        self.checker = checker
+    }
+
+    var availableLanguages: [String] { checker.availableLanguages }
+
+    var automaticallyIdentifiesLanguages: Bool {
+        get { checker.automaticallyIdentifiesLanguages }
+        set { checker.automaticallyIdentifiesLanguages = newValue }
+    }
+
+    func checkSpelling(
+        of stringToCheck: String,
+        startingAt startingOffset: Int,
+        language: String?,
+        wrap wrapFlag: Bool,
+        inSpellDocumentWithTag tag: Int,
+        wordCount: UnsafeMutablePointer<Int>?
+    ) -> NSRange {
+        checker.checkSpelling(
+            of: stringToCheck,
+            startingAt: startingOffset,
+            language: language,
+            wrap: wrapFlag,
+            inSpellDocumentWithTag: tag,
+            wordCount: wordCount
+        )
+    }
+
+    func guesses(
+        forWordRange range: NSRange,
+        in string: String,
+        language: String?,
+        inSpellDocumentWithTag tag: Int
+    ) -> [String]? {
+        checker.guesses(
+            forWordRange: range,
+            in: string,
+            language: language,
+            inSpellDocumentWithTag: tag
+        )
+    }
+
+    func checkGrammar(
+        of stringToCheck: String,
+        startingAt startingOffset: Int,
+        language: String?,
+        wrap wrapFlag: Bool,
+        inSpellDocumentWithTag tag: Int,
+        details: AutoreleasingUnsafeMutablePointer<NSArray?>?
+    ) -> NSRange {
+        checker.checkGrammar(
+            of: stringToCheck,
+            startingAt: startingOffset,
+            language: language,
+            wrap: wrapFlag,
+            inSpellDocumentWithTag: tag,
+            details: details
+        )
+    }
+}
+
+@MainActor
 struct SystemSpellcheckCorrectionDetector: CorrectionDetecting {
     var maximumCandidates: Int = 5
+    private let spellChecker: any CorrectionSpellChecker
+
+    init(
+        maximumCandidates: Int = 5,
+        spellChecker: (any CorrectionSpellChecker)? = nil
+    ) {
+        self.maximumCandidates = maximumCandidates
+        self.spellChecker = spellChecker ?? SystemCorrectionSpellChecker()
+    }
 
     func correctionCandidates(for context: TextFieldContext) async throws -> [CorrectionCandidate] {
         try await detectCorrection(for: context)?.candidates ?? []
@@ -32,7 +138,7 @@ struct SystemSpellcheckCorrectionDetector: CorrectionDetecting {
             return nil
         }
 
-        let checker = NSSpellChecker.shared
+        var checker = spellChecker
         let language = SystemCorrectionLanguage.resolve(context.detectedLanguage, checker: checker)
         checker.automaticallyIdentifiesLanguages = (language == nil)
         guard !Self.isRecognized(target.original, checker: checker, language: language) else {
@@ -82,7 +188,11 @@ struct SystemSpellcheckCorrectionDetector: CorrectionDetecting {
         return max(0.55, min(0.9, base + lengthBoost - penalty))
     }
 
-    private static func isRecognized(_ word: String, checker: NSSpellChecker, language: String?) -> Bool {
+    private static func isRecognized(
+        _ word: String,
+        checker: any CorrectionSpellChecker,
+        language: String?
+    ) -> Bool {
         let misspelled = checker.checkSpelling(
             of: word,
             startingAt: 0,
@@ -105,10 +215,19 @@ struct SystemSpellcheckCorrectionDetector: CorrectionDetecting {
 @MainActor
 struct SystemGrammarCorrectionDetector {
     var maximumCandidates: Int = 5
+    private let spellChecker: any CorrectionSpellChecker
+
+    init(
+        maximumCandidates: Int = 5,
+        spellChecker: (any CorrectionSpellChecker)? = nil
+    ) {
+        self.maximumCandidates = maximumCandidates
+        self.spellChecker = spellChecker ?? SystemCorrectionSpellChecker()
+    }
 
     func correctionCandidates(for context: TextFieldContext) -> [CorrectionCandidate] {
         guard let window = Self.grammarWindow(for: context) else { return [] }
-        let checker = NSSpellChecker.shared
+        var checker = spellChecker
         let language = SystemCorrectionLanguage.resolve(context.detectedLanguage, checker: checker)
         checker.automaticallyIdentifiesLanguages = (language == nil)
 
@@ -337,7 +456,7 @@ struct SystemGrammarCorrectionDetector {
 }
 
 private enum SystemCorrectionLanguage {
-    static func resolve(_ requested: String?, checker: NSSpellChecker) -> String? {
+    static func resolve(_ requested: String?, checker: any CorrectionSpellChecker) -> String? {
         guard let requested, !requested.isEmpty else { return nil }
         let normalized = requested.replacingOccurrences(of: "-", with: "_")
         let available = checker.availableLanguages

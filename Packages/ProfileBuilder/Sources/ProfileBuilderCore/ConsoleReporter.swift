@@ -6,9 +6,11 @@ import TokenProfiles
 /// (no-op) reporter.
 public final class ConsoleReporter {
     public var isQuiet: Bool
+    private let output: (String) -> Void
 
-    public init(isQuiet: Bool = false) {
+    public init(isQuiet: Bool = false, output: @escaping (String) -> Void = { print($0) }) {
         self.isQuiet = isQuiet
+        self.output = output
     }
 
     public func start(gguf: URL, output: URL, family: String, dryRun: Bool) {
@@ -90,6 +92,6 @@ public final class ConsoleReporter {
     }
 
     private func log(_ message: String) {
-        if !isQuiet { print(message) }
+        if !isQuiet { output(message) }
     }
 }
