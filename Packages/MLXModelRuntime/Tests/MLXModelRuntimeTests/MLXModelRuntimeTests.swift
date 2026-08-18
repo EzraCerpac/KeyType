@@ -8,7 +8,76 @@ import MLXNN
 import ModelRuntime
 @testable import MLXModelRuntime
 
+private struct StrategyMatrixBlock {
+    let generationSamples: [Double]
+    let firstVisibleSamples: [Double]
+    let signature: [TokenID]
+    let firstSlices: [RuntimeLogitSlice]
+    let metrics: MLXRuntimeMetricsSnapshot
+    let peakRSSMegabytes: Double
+}
+
+private struct StrategyMatrixMetrics {
+    var forwardCalls = 0
+    var decodedTokenPositions = 0
+    var materializedLogitValues = 0
+    var fullVocabularyMaterializations = 0
+    var batchedFrontierHits = 0
+    var batchedFrontierFallbacks = 0
+
+    mutating func append(_ metrics: MLXRuntimeMetricsSnapshot) {
+        forwardCalls += metrics.forwardCalls
+        decodedTokenPositions += metrics.decodedTokenPositions
+        materializedLogitValues += metrics.materializedLogitValues
+        fullVocabularyMaterializations += metrics.fullVocabularyMaterializations
+        batchedFrontierHits += metrics.batchedFrontierHits
+        batchedFrontierFallbacks += metrics.batchedFrontierFallbacks
+    }
+}
+
+private struct StrategyMatrixResult {
+    var generationSamples: [Double] = []
+    var firstVisibleSamples: [Double] = []
+    var signature: [TokenID] = []
+    var firstSlices: [RuntimeLogitSlice] = []
+    var metrics = StrategyMatrixMetrics()
+    var peakRSSMegabytes = 0.0
+
+    mutating func append(_ block: StrategyMatrixBlock) {
+        generationSamples.append(contentsOf: block.generationSamples)
+        firstVisibleSamples.append(contentsOf: block.firstVisibleSamples)
+        if signature.isEmpty {
+            signature = block.signature
+            firstSlices = block.firstSlices
+        }
+        metrics.append(block.metrics)
+        peakRSSMegabytes = max(peakRSSMegabytes, block.peakRSSMegabytes)
+    }
+}
+
+private func counterbalancedVariantSchedule(variantCount: Int, rounds: Int) -> [[Int]] {
+    guard variantCount > 0, rounds > 0 else { return [] }
+    return (0..<rounds).map { round in
+        (0..<variantCount).map { variant in
+            (variant + round) % variantCount
+        }
+    }
+}
+
 final class MLXModelRuntimeTests: XCTestCase {
+    func testStrategyMatrixScheduleBalancesVariantPositions() {
+        let schedule = counterbalancedVariantSchedule(variantCount: 5, rounds: 5)
+        XCTAssertEqual(schedule.count, 5)
+
+        var positions = Array(repeating: Array(repeating: 0, count: 5), count: 5)
+        for (position, order) in schedule.enumerated() {
+            for variant in order {
+                positions[variant][position] += 1
+            }
+        }
+        XCTAssertTrue(positions.allSatisfy { $0 == Array(repeating: 1, count: 5) })
+    }
+
     func testLoaderRejectsMissingDirectory() async {
         do {
             _ = try await MLXModelLoader.load(
@@ -582,6 +651,195 @@ final class MLXModelRuntimeTests: XCTestCase {
         XCTAssertEqual(metrics.batchedFrontierFallbacks, 0)
     }
 
+    func testIncrementalFrontierDepth4AndDepth8PreserveParityAndCutBranchWork() async throws {
+        for depth in [4, 8] {
+            let incremental = makeSyntheticRuntime(
+                options: MLXRuntimeOptions(
+                    frontierStrategy: .incremental,
+                    logitMaterialization: .full
+                )
+            )
+            addTeardownBlock { await incremental.shutdown() }
+            let reference = makeSyntheticRuntime(
+                options: MLXRuntimeOptions(
+                    frontierStrategy: .reference,
+                    logitMaterialization: .full
+                )
+            )
+            addTeardownBlock { await reference.shutdown() }
+
+            let incrementalRuntime: any SelectiveLogitRuntime = incremental
+            let referenceRuntime: any SelectiveLogitRuntime = reference
+            let anchor = [TokenID(1)]
+            let rootRequest = RuntimeLogitRequest(selection: .fullVocabulary)
+            _ = try await incrementalRuntime.selectLogitsBatch(
+                anchor: anchor,
+                suffixes: [[]],
+                requests: [rootRequest]
+            )
+            _ = try await referenceRuntime.selectLogitsBatch(
+                anchor: anchor,
+                suffixes: [[]],
+                requests: [rootRequest]
+            )
+
+            for level in 1...depth {
+                let suffixes = syntheticBeamSuffixes(depth: level)
+                let requests = suffixes.map { _ in rootRequest }
+                let actual = try await incrementalRuntime.selectLogitsBatch(
+                    anchor: anchor,
+                    suffixes: suffixes,
+                    requests: requests
+                )
+                let expected = try await referenceRuntime.selectLogitsBatch(
+                    anchor: anchor,
+                    suffixes: suffixes,
+                    requests: requests
+                )
+                XCTAssertEqual(actual, expected, "depth-\(level) parity failed")
+            }
+
+            let incrementalMetrics = await incremental.metricsSnapshot()
+            let referenceMetrics = await reference.metricsSnapshot()
+            let expectedReferencePositions = 2 * (depth * (depth + 1) / 2)
+            let expectedIncrementalPositions = 2 * depth
+            XCTAssertEqual(
+                referenceMetrics.branchTokenPositions,
+                expectedReferencePositions,
+                "reference depth-\(depth) workload changed"
+            )
+            XCTAssertEqual(
+                incrementalMetrics.branchTokenPositions,
+                expectedIncrementalPositions,
+                "incremental depth-\(depth) workload changed"
+            )
+            let reduction = 1 - Double(incrementalMetrics.branchTokenPositions)
+                / Double(referenceMetrics.branchTokenPositions)
+            XCTAssertGreaterThanOrEqual(reduction, 0.50, "depth-\(depth) branch work reduction")
+        }
+    }
+
+    func testSelectiveLogitsReduceHostValuesByAtLeast99Percent() async throws {
+        let selectiveRuntime = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .incremental,
+                logitMaterialization: .selective
+            ),
+            vocabularySize: 1_000
+        )
+        addTeardownBlock { await selectiveRuntime.shutdown() }
+        let fullRuntime = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .reference,
+                logitMaterialization: .full
+            ),
+            vocabularySize: 1_000
+        )
+        addTeardownBlock { await fullRuntime.shutdown() }
+
+        let anchor = [TokenID(1)]
+        let selective: any SelectiveLogitRuntime = selectiveRuntime
+        let full: any SelectiveLogitRuntime = fullRuntime
+        let selected = try await selective.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .rawTop(count: 2))]
+        )
+        let complete = try await full.selectLogitsBatch(
+            anchor: anchor,
+            suffixes: [[]],
+            requests: [RuntimeLogitRequest(selection: .fullVocabulary)]
+        )
+
+        let expected = complete[0].candidateLogits
+            .sorted { $0.logit == $1.logit ? $0.tokenID < $1.tokenID : $0.logit > $1.logit }
+            .prefix(2)
+        XCTAssertEqual(selected[0].candidateLogits, Array(expected))
+        XCTAssertEqual(selected[0].globalArgmaxTokenID, complete[0].globalArgmaxTokenID)
+
+        let selectiveMetrics = await selectiveRuntime.metricsSnapshot()
+        let fullMetrics = await fullRuntime.metricsSnapshot()
+        XCTAssertGreaterThan(fullMetrics.materializedLogitValues, 0)
+        XCTAssertLessThanOrEqual(
+            Double(selectiveMetrics.materializedLogitValues)
+                / Double(fullMetrics.materializedLogitValues),
+            0.01,
+            "selective transfer must remain at or below 1% of full-vocabulary values"
+        )
+        XCTAssertEqual(selectiveMetrics.fullVocabularyMaterializations, 0)
+    }
+
+    func testSelectiveWorkloadKeepsFullVocabularyFallbackBelowPointOnePercent() async throws {
+        let runtime = makeSyntheticRuntime(
+            options: MLXRuntimeOptions(
+                frontierStrategy: .incremental,
+                logitMaterialization: .selective
+            ),
+            vocabularySize: 1_000
+        )
+        addTeardownBlock { await runtime.shutdown() }
+        let selective: any SelectiveLogitRuntime = runtime
+        let request = RuntimeLogitRequest(selection: .rawTop(count: 2))
+        let workloadRows = 1_000
+
+        for _ in 0..<workloadRows {
+            _ = try await selective.selectLogitsBatch(
+                anchor: [TokenID(1)],
+                suffixes: [[]],
+                requests: [request]
+            )
+        }
+
+        let metrics = await runtime.metricsSnapshot()
+        let fallbackRate = Double(metrics.fullVocabularyMaterializations) / Double(workloadRows)
+        XCTAssertLessThan(fallbackRate, 0.001, "full-vocabulary fallback rate")
+    }
+
+    func testLiveIncrementalP95RegressionGate() async throws {
+        guard ProcessInfo.processInfo.environment["KEYTYPE_MLX_RUN_P95_GATE"] == "1" else {
+            throw XCTSkip("set KEYTYPE_MLX_RUN_P95_GATE=1 to run the live p95 gate")
+        }
+        let iterations = Int(ProcessInfo.processInfo.environment["KEYTYPE_MLX_P95_ITERATIONS"] ?? "20") ?? 20
+        try XCTSkipUnless(iterations >= 20, "p95 gate needs at least 20 iterations")
+
+        let anchorRuntime = try await loadLocalRuntime(prewarm: true)
+        let anchor = try anchorRuntime.tokenizer.tokenize("The quick brown fox")
+        await anchorRuntime.shutdown()
+        let paths = (1...4).map { syntheticLiveSuffixes(depth: $0) }
+        let reference = try await loadLocalRuntime(
+            options: MLXRuntimeOptions(frontierStrategy: .reference, logitMaterialization: .selective),
+            prewarm: true
+        )
+        addTeardownBlock { await reference.shutdown() }
+        let incremental = try await loadLocalRuntime(
+            options: MLXRuntimeOptions(frontierStrategy: .incremental, logitMaterialization: .selective),
+            prewarm: true
+        )
+        addTeardownBlock { await incremental.shutdown() }
+
+        let referenceSamples = try await measureLiveWorkload(
+            runtime: reference,
+            anchor: anchor,
+            paths: paths,
+            iterations: iterations
+        )
+        let incrementalSamples = try await measureLiveWorkload(
+            runtime: incremental,
+            anchor: anchor,
+            paths: paths,
+            iterations: iterations
+        )
+        let referenceP95 = percentile(referenceSamples.sorted(), 0.95)
+        let incrementalP95 = percentile(incrementalSamples.sorted(), 0.95)
+        try XCTSkipUnless(referenceP95 > 0 && incrementalP95 > 0, "p95 timing was not measurable")
+        let regression = (incrementalP95 / referenceP95 - 1) * 100
+        print(
+            "[mlx-p95-gate] iterations=\(iterations) reference_p95_ms=\(format(referenceP95)) "
+                + "incremental_p95_ms=\(format(incrementalP95)) regression_percent=\(format(regression))"
+        )
+        XCTAssertLessThanOrEqual(regression, 3.0, "incremental p95 regression")
+    }
+
     func testShutdownMakesRuntimeInert() async throws {
         let runtime = try await loadLocalRuntime()
         await runtime.shutdown()
@@ -600,10 +858,12 @@ final class MLXModelRuntimeTests: XCTestCase {
         }
 
         let path = try modelDirectoryPath()
+        let prewarm = ProcessInfo.processInfo.environment["KEYTYPE_MLX_PREWARM"] == "1"
         let loadStart = DispatchTime.now().uptimeNanoseconds
         let runtime = try await MLXModelLoader.load(
             modelDirectory: URL(fileURLWithPath: path),
-            family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f"
+            family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f",
+            prewarm: prewarm
         )
         let coldLoadMillis = elapsedMillis(since: loadStart)
         addTeardownBlock { await runtime.shutdown() }
@@ -628,7 +888,7 @@ final class MLXModelRuntimeTests: XCTestCase {
         let sorted = samples.sorted()
         let meanPromptTokens = Double(suffixes.map { anchor.count + $0.count }.reduce(0, +)) / Double(suffixes.count)
         print(
-            "[mlx-benchmark] requests=200 cold_load_ms=\(format(coldLoadMillis)) "
+            "[mlx-benchmark] requests=200 prewarm=\(prewarm) cold_load_ms=\(format(coldLoadMillis)) "
                 + "first_visible_ms=\(format(firstVisibleMillis)) "
                 + "warm_p50_ms=\(format(percentile(sorted, 0.50))) "
                 + "warm_p90_ms=\(format(percentile(sorted, 0.90))) "
@@ -658,25 +918,82 @@ final class MLXModelRuntimeTests: XCTestCase {
             ("+ batching", MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .selective), false),
             ("+ warm-up", MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .selective), true)
         ]
+        try XCTSkipUnless(iterations > 0, "matrix iterations must be positive")
 
-        var oracleSignature: [TokenID]?
         print("[mlx-matrix] iterations=\(iterations)")
         print("[mlx-matrix] variant|p50_generation_ms|p95_generation_ms|first_visible_ms|forward_calls|branch_token_positions|materialized_logits|full_vocab_materializations|batch_hits|batch_fallbacks|peak_rss_mb|output_parity")
-        for (name, options, prewarm) in variants {
-            let runtime = try await MLXModelLoader.load(
-                modelDirectory: URL(fileURLWithPath: try modelDirectoryPath()),
-                family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f",
-                prewarm: prewarm,
-                options: options
+        var results = Array(repeating: StrategyMatrixResult(), count: variants.count)
+        let rounds = variants.count
+        let schedule = counterbalancedVariantSchedule(variantCount: variants.count, rounds: rounds)
+        for (round, order) in schedule.enumerated() {
+            let blockCount = iterations / rounds + (round < iterations % rounds ? 1 : 0)
+            for variantIndex in order where blockCount > 0 {
+                let block = try await measureStrategyMatrixBlock(
+                    variant: variants[variantIndex],
+                    anchor: anchor,
+                    suffixes: suffixes,
+                    deeperSuffixes: deeperSuffixes,
+                    iterations: blockCount
+                )
+                results[variantIndex].append(block)
+            }
+        }
+
+        let oracleSignature = results[0].signature
+        for (index, result) in results.enumerated() {
+            let (name, _, _) = variants[index]
+            let parity: String
+            if index > 0 {
+                parity = result.signature == oracleSignature ? "pass" : "FAIL"
+                if parity == "FAIL" {
+                    let descriptions = result.firstSlices.map { slice in
+                        slice.candidateLogits
+                            .sorted { $0.logit == $1.logit ? $0.tokenID < $1.tokenID : $0.logit > $1.logit }
+                            .prefix(10)
+                            .map { "\($0.tokenID):\(format(Double($0.logit)))" }
+                            .joined(separator: ",")
+                    }
+                    print("[mlx-matrix-debug] \(name) top10=\(descriptions)")
+                }
+                XCTAssertEqual(result.signature, oracleSignature, "output parity failed for \(name)")
+            } else {
+                parity = "oracle"
+            }
+            let metrics = result.metrics
+            print(
+                "[mlx-matrix] \(name)|\(format(percentile(result.generationSamples.sorted(), 0.50)))|"
+                    + "\(format(percentile(result.generationSamples.sorted(), 0.95)))|"
+                    + "\(format(percentile(result.firstVisibleSamples.sorted(), 0.50)))|"
+                    + "\(metrics.forwardCalls)|\(metrics.decodedTokenPositions)|"
+                    + "\(metrics.materializedLogitValues)|\(metrics.fullVocabularyMaterializations)|"
+                    + "\(metrics.batchedFrontierHits)|\(metrics.batchedFrontierFallbacks)|"
+                    + "\(format(result.peakRSSMegabytes))|\(parity)"
             )
+        }
+    }
+
+    private func measureStrategyMatrixBlock(
+        variant: (String, MLXRuntimeOptions, Bool),
+        anchor: [TokenID],
+        suffixes: [[TokenID]],
+        deeperSuffixes: [[TokenID]],
+        iterations: Int
+    ) async throws -> StrategyMatrixBlock {
+        let runtime = try await MLXModelLoader.load(
+            modelDirectory: URL(fileURLWithPath: try modelDirectoryPath()),
+            family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f",
+            prewarm: variant.2,
+            options: variant.1
+        )
+        do {
             let selective: any SelectiveLogitRuntime = runtime
             var generationSamples: [Double] = []
             var firstVisibleSamples: [Double] = []
             var signature: [TokenID] = []
             var firstSlices: [RuntimeLogitSlice] = []
+            await runtime.resetMetrics()
             for _ in 0..<iterations {
                 await runtime.resetKVCache()
-                await runtime.resetMetrics()
                 let generationStart = DispatchTime.now().uptimeNanoseconds
                 _ = try await selective.selectLogitsBatch(
                     anchor: anchor,
@@ -704,39 +1021,25 @@ final class MLXModelRuntimeTests: XCTestCase {
                 }
             }
             let metrics = await runtime.metricsSnapshot()
-            let parity: String
-            if let oracleSignature {
-                parity = signature == oracleSignature ? "pass" : "FAIL"
-                if parity == "FAIL" {
-                    let descriptions = firstSlices.map { slice in
-                        slice.candidateLogits
-                            .sorted { $0.logit == $1.logit ? $0.tokenID < $1.tokenID : $0.logit > $1.logit }
-                            .prefix(10)
-                            .map { "\($0.tokenID):\(format(Double($0.logit)))" }
-                            .joined(separator: ",")
-                    }
-                    print("[mlx-matrix-debug] \(name) top10=\(descriptions)")
-                }
-                XCTAssertEqual(signature, oracleSignature, "output parity failed for \(name)")
-            } else {
-                oracleSignature = signature
-                parity = "oracle"
-            }
-            print(
-                "[mlx-matrix] \(name)|\(format(percentile(generationSamples.sorted(), 0.50)))|"
-                    + "\(format(percentile(generationSamples.sorted(), 0.95)))|"
-                    + "\(format(percentile(firstVisibleSamples.sorted(), 0.50)))|"
-                    + "\(metrics.forwardCalls)|\(metrics.decodedTokenPositions)|"
-                    + "\(metrics.materializedLogitValues)|\(metrics.fullVocabularyMaterializations)|"
-                    + "\(metrics.batchedFrontierHits)|\(metrics.batchedFrontierFallbacks)|"
-                    + "\(format(peakRSSMegabytes()))|\(parity)"
-            )
+            let peakRSS = peakRSSMegabytes()
             await runtime.shutdown()
+            return StrategyMatrixBlock(
+                generationSamples: generationSamples,
+                firstVisibleSamples: firstVisibleSamples,
+                signature: signature,
+                firstSlices: firstSlices,
+                metrics: metrics,
+                peakRSSMegabytes: peakRSS
+            )
+        } catch {
+            await runtime.shutdown()
+            throw error
         }
     }
 
     private func loadLocalRuntime(
         options: MLXRuntimeOptions = .init(),
+        prewarm: Bool = false,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws -> MLXLocalModelRuntime {
@@ -744,19 +1047,21 @@ final class MLXModelRuntimeTests: XCTestCase {
         return try await MLXModelLoader.load(
             modelDirectory: URL(fileURLWithPath: path),
             family: "qwen3-mlx-v248077-26b3789c732204d46b8c7e6e4b8f9f0f",
+            prewarm: prewarm,
             options: options
         )
     }
 
     private func makeSyntheticRuntime(
         options: MLXRuntimeOptions,
-        contextLength: Int = 128
+        contextLength: Int = 128,
+        vocabularySize: Int = 8
     ) -> MLXLocalModelRuntime {
         let context = ModelContext(
             configuration: ModelConfiguration(id: "synthetic-kv-only"),
-            model: SyntheticKVOnlyLanguageModel(vocabularySize: 8),
+            model: SyntheticKVOnlyLanguageModel(vocabularySize: vocabularySize),
             processor: StandInUserInputProcessor(),
-            tokenizer: SyntheticMLXTokenizer(vocabularySize: 8)
+            tokenizer: SyntheticMLXTokenizer(vocabularySize: vocabularySize)
         )
         return MLXLocalModelRuntime(
             context: context,
@@ -858,6 +1163,47 @@ final class MLXModelRuntimeTests: XCTestCase {
             }
             .prefix(count)
             .map(\.tokenID)
+    }
+
+    private func syntheticBeamSuffixes(depth: Int) -> [[TokenID]] {
+        precondition(depth > 0)
+        let first = [TokenID(2)] + (1..<depth).map { TokenID(3 + ($0 % 5)) }
+        let second = [TokenID(3)] + (1..<depth).map { TokenID(4 + ($0 % 4)) }
+        return [first, second]
+    }
+
+    private func syntheticLiveSuffixes(depth: Int) -> [[TokenID]] {
+        syntheticBeamSuffixes(depth: depth)
+    }
+
+    private func measureLiveWorkload(
+        runtime: MLXLocalModelRuntime,
+        anchor: [TokenID],
+        paths: [[[TokenID]]],
+        iterations: Int
+    ) async throws -> [Double] {
+        let selective: any SelectiveLogitRuntime = runtime
+        let request = RuntimeLogitRequest(selection: .rawTop(count: 8))
+        var samples: [Double] = []
+        samples.reserveCapacity(iterations)
+        for _ in 0..<iterations {
+            await runtime.resetKVCache()
+            let start = DispatchTime.now().uptimeNanoseconds
+            _ = try await selective.selectLogitsBatch(
+                anchor: anchor,
+                suffixes: [[]],
+                requests: [request]
+            )
+            for suffixes in paths {
+                _ = try await selective.selectLogitsBatch(
+                    anchor: anchor,
+                    suffixes: suffixes,
+                    requests: suffixes.map { _ in request }
+                )
+            }
+            samples.append(elapsedMillis(since: start))
+        }
+        return samples
     }
 
     private struct DeterministicBenchmarkRNG {
