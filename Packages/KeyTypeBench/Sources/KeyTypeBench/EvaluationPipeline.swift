@@ -6,7 +6,7 @@ import ModelRuntime
 import Prompting
 import TokenProfiles
 
-public struct BenchmarkModelInfo: Codable, Equatable {
+public struct BenchmarkModelInfo: Codable, Equatable, Sendable {
     public var identifier: String
     public var filename: String
     public var path: String?
@@ -313,6 +313,8 @@ public final class ProductionCompletionEvaluator {
     private let modelInfo: BenchmarkModelInfo
     private let defaultMaxCompletionTokens: Int
     private let defaultMaxDisplayWidth: Int
+
+    public var benchmarkModelInfo: BenchmarkModelInfo { modelInfo }
 
     public init(
         runtime: LocalModelRuntime,

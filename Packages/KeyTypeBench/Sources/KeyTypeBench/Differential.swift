@@ -54,6 +54,7 @@ public enum BenchmarkDifferential {
         case provenanceMismatch(String)
         case missingBinding(String)
         case incompatibleBinding(String)
+        case outputMismatch([String])
 
         public var description: String {
             switch self {
@@ -65,7 +66,17 @@ public enum BenchmarkDifferential {
             case let .provenanceMismatch(field): return "Reference and candidate provenance differ at \(field)."
             case let .missingBinding(field): return "Benchmark run binding is missing \(field)."
             case let .incompatibleBinding(field): return "Reference and candidate run bindings differ at \(field)."
+            case let .outputMismatch(caseIDs):
+                return "Output parity failed for case IDs: \(caseIDs.joined(separator: ", "))."
             }
+        }
+    }
+
+    /// Turns a comparison report into a command failure when any matched row differs.
+    /// Configuration and case-set failures are thrown directly by `compare`.
+    public static func requireOutputParity(_ report: BenchmarkDifferentialReport) throws {
+        guard report.outputMismatchCaseIDs.isEmpty else {
+            throw ComparisonError.outputMismatch(report.outputMismatchCaseIDs)
         }
     }
 

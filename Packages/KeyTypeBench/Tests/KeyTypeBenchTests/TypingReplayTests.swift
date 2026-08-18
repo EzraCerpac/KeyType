@@ -30,11 +30,14 @@ final class TypingReplayTests: XCTestCase {
             try XCTUnwrap(event.finalVisibleAtMilliseconds)
         )
         XCTAssertTrue(event.provisionalMonotonic)
-        XCTAssertTrue(event.noRetraction)
-        XCTAssertTrue(event.finalPrefixCompatible)
+        XCTAssertEqual(event.noRetraction, true)
+        XCTAssertEqual(event.finalPrefixCompatible, true)
         XCTAssertTrue(event.finalVisibleText?.hasPrefix(try XCTUnwrap(event.firstProvisionalText)) == true)
         XCTAssertNotEqual(event.firstProvisionalText, event.finalVisibleText)
         XCTAssertEqual(report.metric, TypingReplayReport.metricName)
+        XCTAssertEqual(report.caseID, "replay")
+        XCTAssertEqual(report.modelInfo.sourceRevision, "test")
+        XCTAssertEqual(report.modelInfo.datasetIdentity, "replay")
 
         let output = FileManager.default.temporaryDirectory
             .appendingPathComponent("keytype-replay-\(UUID().uuidString)", isDirectory: true)
@@ -66,6 +69,12 @@ final class TypingReplayTests: XCTestCase {
         XCTAssertGreaterThan(report.cancellationCount, 0)
         XCTAssertGreaterThan(runtime.cancellationCount, 0)
         XCTAssertTrue(report.events.dropLast().allSatisfy(\.generationCancelled))
+        let cancelled = try XCTUnwrap(report.events.first(where: \.generationCancelled))
+        XCTAssertNil(cancelled.noRetraction)
+        XCTAssertNil(cancelled.finalPrefixCompatible)
+        XCTAssertTrue(cancelled.provisionalMonotonic)
+        XCTAssertTrue(report.allNoRetraction)
+        XCTAssertTrue(report.allFinalPrefixCompatible)
     }
 
     func testReplayPropagatesFailedGeneration() async throws {
@@ -111,8 +120,8 @@ final class TypingReplayTests: XCTestCase {
         XCTAssertNil(event.firstProvisionalText)
         XCTAssertNil(event.finalVisibleText)
         XCTAssertEqual(event.finalSuppressionReason, "insertionUnsafe")
-        XCTAssertFalse(event.finalPrefixCompatible)
-        XCTAssertTrue(event.noRetraction)
+        XCTAssertEqual(event.finalPrefixCompatible, false)
+        XCTAssertEqual(event.noRetraction, true)
     }
 
     func testFinalVisibleFallbackProvidesEventToVisibleMetricWhenProvisionalIsFiltered() async throws {
@@ -134,7 +143,7 @@ final class TypingReplayTests: XCTestCase {
         XCTAssertEqual(event.finalVisibleText, ".a")
         XCTAssertNil(event.firstProvisionalAtMilliseconds)
         XCTAssertNotNil(event.finalVisibleAtMilliseconds)
-        XCTAssertTrue(event.finalPrefixCompatible)
+        XCTAssertEqual(event.finalPrefixCompatible, true)
         XCTAssertEqual(
             event.firstVisibleAtMilliseconds,
             event.finalVisibleAtMilliseconds

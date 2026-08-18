@@ -60,10 +60,13 @@ public struct TypingReplayEventResult: Codable, Equatable, Sendable {
     public var generationCompleted: Bool
     public var generationCancelled: Bool
     public var provisionalMonotonic: Bool
-    public var noRetraction: Bool
+    /// Nil means the event was cancelled before a final candidate existed, so this check is not
+    /// applicable. Provisional monotonicity remains measured for cancelled events.
+    public var noRetraction: Bool?
     /// True when every visible provisional is a prefix of the final visible candidate. A proper
     /// prefix is valid; this is compatibility, not equality.
-    public var finalPrefixCompatible: Bool
+    /// Nil means the event was cancelled before a final candidate existed.
+    public var finalPrefixCompatible: Bool?
 
     fileprivate init(
         eventIndex: Int,
@@ -89,14 +92,18 @@ public struct TypingReplayEventResult: Codable, Equatable, Sendable {
         self.generationCompleted = completed
         self.generationCancelled = cancelled
         self.provisionalMonotonic = Self.isMonotonic(capture.provisionalTexts)
-        self.noRetraction = Self.hasNoRetraction(
-            provisionalTexts: capture.provisionalTexts,
-            finalVisibleText: capture.finalVisibleText
-        )
-        self.finalPrefixCompatible = Self.hasFinalPrefixCompatibility(
-            provisionalTexts: capture.provisionalTexts,
-            finalVisibleText: capture.finalVisibleText
-        )
+        self.noRetraction = cancelled
+            ? nil
+            : Self.hasNoRetraction(
+                provisionalTexts: capture.provisionalTexts,
+                finalVisibleText: capture.finalVisibleText
+            )
+        self.finalPrefixCompatible = cancelled
+            ? nil
+            : Self.hasFinalPrefixCompatibility(
+                provisionalTexts: capture.provisionalTexts,
+                finalVisibleText: capture.finalVisibleText
+            )
     }
 
     private static func isMonotonic(_ values: [String]) -> Bool {
@@ -129,6 +136,8 @@ public struct TypingReplayReport: Codable, Equatable, Sendable {
 
     public var schemaVersion: Int
     public var metric: String
+    public var caseID: String
+    public var modelInfo: BenchmarkModelInfo
     public var pacing: TypingReplayPacing
     public var intervalMilliseconds: Double
     public var eventCount: Int
@@ -141,18 +150,23 @@ public struct TypingReplayReport: Codable, Equatable, Sendable {
     public var events: [TypingReplayEventResult]
 
     fileprivate init(
+        benchmarkCase: KeyTypeBenchCase,
+        modelInfo: BenchmarkModelInfo,
         configuration: TypingReplayConfiguration,
         events: [TypingReplayEventResult]
     ) {
-        schemaVersion = 2
+        schemaVersion = 3
         metric = Self.metricName
+        caseID = benchmarkCase.id
+        self.modelInfo = modelInfo
         pacing = configuration.pacing
         intervalMilliseconds = configuration.intervalMilliseconds
         eventCount = events.count
         cancellationCount = events.filter(\.generationCancelled).count
         allProvisionalMonotonic = events.allSatisfy(\.provisionalMonotonic)
-        allNoRetraction = events.allSatisfy(\.noRetraction)
-        allFinalPrefixCompatible = events.allSatisfy(\.finalPrefixCompatible)
+        let completedEvents = events.filter { !$0.generationCancelled }
+        allNoRetraction = completedEvents.allSatisfy { $0.noRetraction == true }
+        allFinalPrefixCompatible = completedEvents.allSatisfy { $0.finalPrefixCompatible == true }
         let firstVisible = events.compactMap(\.firstVisibleAtMilliseconds)
         p50EventToFirstVisibleMilliseconds = Self.percentile(firstVisible, p: 0.50)
         p95EventToFirstVisibleMilliseconds = Self.percentile(firstVisible, p: 0.95)
@@ -199,7 +213,12 @@ public final class TypingReplayRunner {
             includeEmpty: configuration.includeEmptyPrefix
         )
         guard !prefixes.isEmpty else {
-            return TypingReplayReport(configuration: configuration, events: [])
+            return TypingReplayReport(
+                benchmarkCase: benchmarkCase,
+                modelInfo: evaluator.benchmarkModelInfo,
+                configuration: configuration,
+                events: []
+            )
         }
 
         var entries: [(index: Int, prefix: String, start: UInt64, capture: TypingReplayCapture, task: Task<TypingReplayTaskOutcome, Never>)] = []
@@ -274,7 +293,12 @@ public final class TypingReplayRunner {
                 cancelled: cancelled
             ))
         }
-        return TypingReplayReport(configuration: configuration, events: results)
+        return TypingReplayReport(
+            benchmarkCase: benchmarkCase,
+            modelInfo: evaluator.benchmarkModelInfo,
+            configuration: configuration,
+            events: results
+        )
     }
 
     private static func prefixes(of text: String, includeEmpty: Bool) -> [String] {

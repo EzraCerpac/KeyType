@@ -2,6 +2,29 @@ import KeyTypeBench
 import XCTest
 
 final class DifferentialTests: XCTestCase {
+    func testOutputMismatchFailsParityGate() throws {
+        var report = BenchmarkDifferentialReport(
+            referenceVariant: "reference+full",
+            candidateVariant: "incremental+full",
+            referenceRowCount: 1,
+            candidateRowCount: 1,
+            matchedCaseCount: 1,
+            outputParityCount: 0,
+            outputMismatchCaseIDs: ["case-a"],
+            p50GenerationDeltaMs: 0,
+            p95GenerationDeltaMs: 0,
+            p50TotalDeltaMs: 0,
+            p95TotalDeltaMs: 0
+        )
+
+        XCTAssertThrowsError(try BenchmarkDifferential.requireOutputParity(report)) { error in
+            XCTAssertEqual(error as? BenchmarkDifferential.ComparisonError, .outputMismatch(["case-a"]))
+        }
+
+        report.outputMismatchCaseIDs = []
+        XCTAssertNoThrow(try BenchmarkDifferential.requireOutputParity(report))
+    }
+
     func testDifferentCaseSetsAreRejected() throws {
         let reference = [makeRow(caseID: "a", variant: "reference+full")]
         let candidate = [
