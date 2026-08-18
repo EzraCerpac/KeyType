@@ -2220,6 +2220,7 @@ final class CompletionController {
         debounceTask?.cancel()
         generationTask?.cancel()
         warmupTask?.cancel()
+        generationGate.invalidate()
         finishActiveLatencyTrace(outcome: "accepted-word")
         latestContext = context.replacingBeforeCursor(context.beforeCursor + head)
         let remainder = rest.isEmpty ? nil : CompletionCandidate(text: rest, mode: .prose)

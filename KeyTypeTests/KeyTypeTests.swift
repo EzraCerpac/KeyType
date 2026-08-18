@@ -154,6 +154,26 @@ struct KeyTypeTests {
         ))
     }
 
+    @Test func wordAcceptanceInvalidatesQueuedProvisionalCallbacks() {
+        var gate = CompletionController.GenerationGate()
+        let inFlight = gate.begin(contextKey: "before-acceptance")
+
+        gate.invalidate()
+
+        #expect(!gate.acceptsProvisional(
+            inFlight,
+            requestContextKey: "before-acceptance",
+            latestContextKey: "before-acceptance",
+            hasFocusedSnapshot: true
+        ))
+        #expect(!gate.acceptsFinal(
+            inFlight,
+            requestContextKey: "before-acceptance",
+            latestContextKey: "before-acceptance",
+            hasFocusedSnapshot: true
+        ))
+    }
+
     @Test func modelLoadGateRejectsStaleLoadAndReloadAfterStop() {
         var gate = CompletionController.ModelLoadGate()
         let oldLoad = gate.begin(target: "old-model")
