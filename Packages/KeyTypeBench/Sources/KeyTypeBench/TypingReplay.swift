@@ -64,7 +64,8 @@ public struct TypingReplayEventResult: Codable, Equatable, Sendable {
     /// applicable. Provisional monotonicity remains measured for cancelled events.
     public var noRetraction: Bool?
     /// True when every visible provisional is a prefix of the final visible candidate. A proper
-    /// prefix is valid; this is compatibility, not equality.
+    /// prefix is valid; this is compatibility, not equality. A suppressed final is compatible
+    /// only when no provisional text was shown.
     /// Nil means the event was cancelled before a final candidate existed.
     public var finalPrefixCompatible: Bool?
 
@@ -126,7 +127,7 @@ public struct TypingReplayEventResult: Codable, Equatable, Sendable {
         provisionalTexts: [String],
         finalVisibleText: String?
     ) -> Bool {
-        guard let finalVisibleText else { return false }
+        guard let finalVisibleText else { return provisionalTexts.isEmpty }
         return provisionalTexts.allSatisfy(finalVisibleText.hasPrefix)
     }
 }

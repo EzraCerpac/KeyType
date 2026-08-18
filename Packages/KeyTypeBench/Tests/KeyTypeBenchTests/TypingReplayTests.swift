@@ -120,7 +120,7 @@ final class TypingReplayTests: XCTestCase {
         XCTAssertNil(event.firstProvisionalText)
         XCTAssertNil(event.finalVisibleText)
         XCTAssertEqual(event.finalSuppressionReason, "insertionUnsafe")
-        XCTAssertEqual(event.finalPrefixCompatible, false)
+        XCTAssertEqual(event.finalPrefixCompatible, true)
         XCTAssertEqual(event.noRetraction, true)
     }
 
