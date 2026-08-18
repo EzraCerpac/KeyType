@@ -6,17 +6,35 @@ import ModelRuntime
 import ProfileBuilderCore
 import TokenProfiles
 
+/// Wall-clock stages for one complete MLX readiness gate. These timings deliberately keep bundle
+/// validation, model construction, tokenizer checks, profile work, and the inference probe apart.
+public struct MLXPreflightTimings: Sendable, Equatable {
+    public let bundleValidationMilliseconds: Double
+    public let modelLoadMilliseconds: Double
+    public let tokenizerValidationMilliseconds: Double
+    public let profileMilliseconds: Double
+    public let probeMilliseconds: Double
+    public let totalMilliseconds: Double
+}
+
 /// The live, validated assets needed by the constrained decoder. Keeping the runtime alive here
 /// transfers ownership to the engine; callers must not create a second runtime for the same bundle.
 public struct PreparedMLXModel {
     public let runtime: MLXLocalModelRuntime
     public let profile: MmapAutocompleteProfile
     public let family: String
+    public let timings: MLXPreflightTimings
 
-    init(runtime: MLXLocalModelRuntime, profile: MmapAutocompleteProfile, family: String) {
+    init(
+        runtime: MLXLocalModelRuntime,
+        profile: MmapAutocompleteProfile,
+        family: String,
+        timings: MLXPreflightTimings
+    ) {
         self.runtime = runtime
         self.profile = profile
         self.family = family
+        self.timings = timings
     }
 }
 
@@ -42,14 +60,17 @@ public enum MLXModelPreflight {
         _ model: SupportedMLXModel,
         directory: URL? = nil
     ) async throws -> PreparedMLXModel {
+        let totalStart = DispatchTime.now().uptimeNanoseconds
         let directory = try directory ?? ModelContainer.mlxModelDirectoryURL(identifier: model.id)
         // The receipt is only a fast path for the immutable manifest files. It is invalidated by
         // any catalog, inode, size, or modification-time change and therefore never turns a
         // changed bundle into a ready model without a fresh SHA-256 pass.
+        let validationStart = DispatchTime.now().uptimeNanoseconds
         let receipt = try ModelBundleValidator.validateForPreflight(
             directory: directory,
             manifest: model
         )
+        let bundleValidationMilliseconds = elapsedMilliseconds(since: validationStart)
 
         // Current Qwen 3.5 MLX bundles expose a hybrid recurrent cache. Keep production setup on
         // the conservative incremental/full path; benchmark-only defaults may still exercise
@@ -60,27 +81,35 @@ public enum MLXModelPreflight {
         case .kvCacheBatching:
             MLXRuntimeOptions(frontierStrategy: .batched, logitMaterialization: .full)
         }
+        let modelLoadStart = DispatchTime.now().uptimeNanoseconds
         let runtime = try await MLXModelLoader.load(
             modelDirectory: directory,
             family: model.tokenizerFamily,
             options: options
         )
+        let modelLoadMilliseconds = elapsedMilliseconds(since: modelLoadStart)
         do {
+            let tokenizerStart = DispatchTime.now().uptimeNanoseconds
             let digest = try runtime.mlxTokenizer.tokenizerDigest().hex
             guard digest == model.expectedTokenizerDigest else {
                 throw PreflightError.tokenizerDigestMismatch(expected: model.expectedTokenizerDigest, found: digest)
             }
             try validateFIMMarkers(runtime)
+            let tokenizerValidationMilliseconds = elapsedMilliseconds(since: tokenizerStart)
+            let profileStart = DispatchTime.now().uptimeNanoseconds
             let profile = try buildOrOpenProfile(runtime: runtime, model: model)
+            let profileMilliseconds = elapsedMilliseconds(since: profileStart)
 
             // A small actual inference catches invalid weights/configuration that a tokenizer-only
             // validation cannot. It is not a quality benchmark.
+            let probeStart = DispatchTime.now().uptimeNanoseconds
             let probe = try runtime.tokenizer.tokenize("KeyType")
             try await runtime.prepare(promptTokens: probe)
             guard !(try await runtime.logitsForNextToken()).isEmpty else {
                 throw MLXRuntimeError.emptyPrepareResult
             }
             await runtime.resetKVCache()
+            let probeMilliseconds = elapsedMilliseconds(since: probeStart)
             // The profile is opened and checked against the live tokenizer above. Hash it only
             // when this bundle/profile pair has not already passed the complete gate; stable file
             // metadata in the receipt makes subsequent launches cheap without weakening the live
@@ -100,7 +129,19 @@ public enum MLXModelPreflight {
                     vocabularySize: runtime.metadata.vocabularySize
                 )
             }
-            return PreparedMLXModel(runtime: runtime, profile: profile, family: model.tokenizerFamily)
+            return PreparedMLXModel(
+                runtime: runtime,
+                profile: profile,
+                family: model.tokenizerFamily,
+                timings: MLXPreflightTimings(
+                    bundleValidationMilliseconds: bundleValidationMilliseconds,
+                    modelLoadMilliseconds: modelLoadMilliseconds,
+                    tokenizerValidationMilliseconds: tokenizerValidationMilliseconds,
+                    profileMilliseconds: profileMilliseconds,
+                    probeMilliseconds: probeMilliseconds,
+                    totalMilliseconds: elapsedMilliseconds(since: totalStart)
+                )
+            )
         } catch {
             await runtime.shutdown()
             throw error
@@ -137,6 +178,10 @@ public enum MLXModelPreflight {
                 throw PreflightError.missingFIMMarker(marker)
             }
         }
+    }
+
+    private static func elapsedMilliseconds(since start: UInt64) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
     }
 
     private static func buildOrOpenProfile(

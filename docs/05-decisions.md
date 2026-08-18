@@ -3713,3 +3713,20 @@ text. Both are now closed:
   not become silently selected after an update, and the profile collision is removed. A future
   Qwen-published Base MLX bundle can be recommended only after adding a distinct catalog entry,
   pinned provenance, live preflight, and parity evidence.
+
+## ADR-122 — Transfer selected MLX preflight ownership and warm before readiness
+
+- Date: 2026-08-18
+- Status: accepted
+- Context: Model setup performed the complete MLX integrity, tokenizer, profile, and inference
+  gate, shut that runtime down, then asked the completion controller to repeat the same work. The
+  controller also published `ready` before its generation warm-up, so the first real keystroke paid
+  costs that readiness did not describe.
+- Decision: Keep at most one fully prepared runtime only when setup is immediately selecting that
+  model, transfer its ownership once to engine construction, and explicitly shut down any displaced
+  runtime. Background validation continues to release runtimes. Complete one bounded, cancellable
+  generation warm-up off the main actor before an MLX engine becomes ready, and record validation,
+  load, tokenizer, profile, probe, and warm-up timings separately.
+- Consequences: A newly selected MLX model avoids duplicate preflight, readiness means the first
+  generation path has been initialized, and startup reporting can distinguish real work from work
+  merely moved earlier. GGUF remains the default and keeps its existing asynchronous warm-up.

@@ -12,6 +12,41 @@ import ModelManagement
 import ModelProfileGeneration
 import Observation
 
+/// One-shot ownership transfer used when setup has already paid for a complete MLX preflight.
+/// A value is consumed at most once; replacing it returns the displaced value to its owner so the
+/// caller can release model/GPU resources explicitly.
+struct SingleModelHandoff<Value> {
+    private var entry: (modelID: String, value: Value)?
+
+    @discardableResult
+    mutating func store(_ value: Value, for modelID: String) -> Value? {
+        let displaced = entry?.value
+        entry = (modelID, value)
+        return displaced
+    }
+
+    mutating func take(for modelID: String) -> Value? {
+        guard entry?.modelID == modelID else { return nil }
+        defer { entry = nil }
+        return entry?.value
+    }
+}
+
+/// Setup and engine loading both run through the main actor. Keeping the handoff here avoids a
+/// second full preflight without making prepared runtimes a process-wide cache.
+@MainActor
+enum PreparedMLXModelHandoff {
+    private static var storage = SingleModelHandoff<PreparedMLXModel>()
+
+    static func store(_ prepared: PreparedMLXModel, for modelID: String) -> PreparedMLXModel? {
+        storage.store(prepared, for: modelID)
+    }
+
+    static func take(for modelID: String) -> PreparedMLXModel? {
+        storage.take(for: modelID)
+    }
+}
+
 @MainActor
 @Observable
 final class ModelSetupCoordinator {
@@ -273,11 +308,21 @@ final class ModelSetupCoordinator {
         defer { mlxSelectionWhenReady.remove(model.id) }
         do {
             let prepared = try await MLXModelPreflight.prepare(model)
-            await MLXModelPreflight.shutdown(prepared)
             try Task.checkCancellation()
-            guard mlxPreparationStates[model.id] != nil else { return }
+            guard mlxPreparationStates[model.id] != nil else {
+                await MLXModelPreflight.shutdown(prepared)
+                return
+            }
+            let shouldSelect = request.selectWhenReady || mlxSelectionWhenReady.contains(model.id)
+            if shouldSelect {
+                if let displaced = PreparedMLXModelHandoff.store(prepared, for: model.id) {
+                    await MLXModelPreflight.shutdown(displaced)
+                }
+            } else {
+                await MLXModelPreflight.shutdown(prepared)
+            }
             mlxPreparationStates[model.id] = .ready
-            if request.selectWhenReady || mlxSelectionWhenReady.contains(model.id) {
+            if shouldSelect {
                 notifyMLXModelReadyIfNeeded(model.id)
             }
         } catch is CancellationError {

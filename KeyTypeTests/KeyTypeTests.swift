@@ -234,7 +234,9 @@ struct KeyTypeTests {
             detectedLanguage: "en"
         )
 
-        let candidates = SystemGrammarCorrectionDetector().correctionCandidates(for: context)
+        let candidates = SystemGrammarCorrectionDetector(
+            spellChecker: .fixture
+        ).correctionCandidates(for: context)
 
         #expect(candidates.contains {
             $0.original == "is"
@@ -252,7 +254,11 @@ struct KeyTypeTests {
             detectedLanguage: "en"
         )
 
-        #expect(SystemGrammarCorrectionDetector().correctionCandidates(for: context).isEmpty)
+        #expect(
+            SystemGrammarCorrectionDetector(spellChecker: .fixture)
+                .correctionCandidates(for: context)
+                .isEmpty
+        )
     }
 
     @Test @MainActor func spellingCandidateCanComposeThroughSystemGrammar() {
@@ -271,7 +277,9 @@ struct KeyTypeTests {
             validation: CorrectionValidation(method: .modelScore)
         )
 
-        let candidates = SystemGrammarCorrectionDetector().candidates(afterApplying: spelling, in: context)
+        let candidates = SystemGrammarCorrectionDetector(
+            spellChecker: .fixture
+        ).candidates(afterApplying: spelling, in: context)
 
         #expect(candidates.contains {
             $0.original == "popsiclse is"
@@ -294,7 +302,9 @@ struct KeyTypeTests {
             target: Self.target,
             detectedLanguage: "en"
         )
-        let detector = SystemSpellcheckCorrectionDetector()
+        let detector = SystemSpellcheckCorrectionDetector(
+            spellChecker: .fixture
+        )
 
         let displayCandidates = try await detector.detectCorrection(for: displayContext)?.candidates ?? []
         let suggestionCandidates = try await detector.detectCorrection(for: suggestionsContext)?.candidates ?? []
@@ -310,7 +320,9 @@ struct KeyTypeTests {
             detectedLanguage: "en"
         )
 
-        let detection = try await SystemSpellcheckCorrectionDetector().detectCorrection(for: context)
+        let detection = try await SystemSpellcheckCorrectionDetector(
+            spellChecker: .fixture
+        ).detectCorrection(for: context)
 
         #expect(detection == nil)
     }
@@ -1029,5 +1041,72 @@ struct KeyTypeTests {
         #expect(history.minimumEntriesPerKind == 15)
         #expect(history.rollbackEntryCount == 15)
         #expect(history.appendEntryCount == 135)
+    }
+}
+
+@MainActor
+private struct DeterministicCorrectionSpellChecker: CorrectionSpellChecker {
+    var automaticallyIdentifiesLanguages = false
+
+    private let recognizedWords: Set<String>
+    private let guessesByWord: [String: [String]]
+
+    private init(recognizedWords: Set<String>, guessesByWord: [String: [String]]) {
+        self.recognizedWords = recognizedWords
+        self.guessesByWord = guessesByWord
+    }
+
+    static let fixture = DeterministicCorrectionSpellChecker(
+        recognizedWords: ["displayed", "suggestions", "deliciou"],
+        guessesByWord: [
+            "displayd": ["displayed"],
+            "suggestionss": ["suggestions"]
+        ]
+    )
+
+    var availableLanguages: [String] { ["en"] }
+
+    func checkSpelling(
+        of stringToCheck: String,
+        startingAt _: Int,
+        language _: String?,
+        wrap _: Bool,
+        inSpellDocumentWithTag _: Int,
+        wordCount _: UnsafeMutablePointer<Int>?
+    ) -> NSRange {
+        recognizedWords.contains(stringToCheck)
+            ? NSRange(location: NSNotFound, length: 0)
+            : NSRange(location: 0, length: (stringToCheck as NSString).length)
+    }
+
+    func guesses(
+        forWordRange _: NSRange,
+        in string: String,
+        language _: String?,
+        inSpellDocumentWithTag _: Int
+    ) -> [String]? {
+        guessesByWord[string]
+    }
+
+    func checkGrammar(
+        of stringToCheck: String,
+        startingAt _: Int,
+        language _: String?,
+        wrap _: Bool,
+        inSpellDocumentWithTag _: Int,
+        details: AutoreleasingUnsafeMutablePointer<NSArray?>?
+    ) -> NSRange {
+        guard stringToCheck.contains("popsicles is") else {
+            details?.pointee = nil
+            return NSRange(location: NSNotFound, length: 0)
+        }
+
+        let issue = (stringToCheck as NSString).range(of: "is")
+        details?.pointee = [[
+            NSGrammarRange: NSValue(range: issue),
+            NSGrammarCorrections: ["are"],
+            NSGrammarConfidenceScore: 0.9
+        ]] as NSArray
+        return NSRange(location: 0, length: (stringToCheck as NSString).length)
     }
 }

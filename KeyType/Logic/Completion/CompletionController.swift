@@ -525,14 +525,17 @@ final class CompletionController {
         // model. Both are read now, on the main actor, before suspending into the off-main load.
         let adjustments = ThresholdTuner.adjustments(for: telemetry.snapshot())
         let modelFilename = settings.selectedModelFilename ?? ModelContainer.defaultModelFilename
+        let preparedMLX = PreparedMLXModelHandoff.take(for: modelFilename)
         activeModelFilename = modelFilename
         let identity = modelLoadGate.begin(target: modelFilename)
+        let loadStartedAt = DispatchTime.now().uptimeNanoseconds
         modelLoadTask = Task {
             do {
                 let loaded = try await Self.buildEngine(
                     compatibilityStore: compatibilityStore,
                     modelFilename: modelFilename,
-                    adjustments: adjustments
+                    adjustments: adjustments,
+                    preparedMLX: preparedMLX
                 )
                 guard !Task.isCancelled,
                       self.modelLoadGate.accepts(
@@ -546,7 +549,18 @@ final class CompletionController {
                 self.engine = loaded.engine
                 self.promptBuilder = loaded.promptBuilder
                 self.loadState = .ready
-                self.startStartupWarmup(engine: loaded.engine)
+                if !loaded.didWarmUp {
+                    self.startStartupWarmup(engine: loaded.engine)
+                }
+                if let timings = loaded.preflightTimings,
+                   let warmupMilliseconds = loaded.warmupMilliseconds {
+                    let engineReadyMilliseconds = Double(
+                        DispatchTime.now().uptimeNanoseconds - loadStartedAt
+                    ) / 1_000_000
+                    self.log.info(
+                        "MLX ready validation_ms=\(timings.bundleValidationMilliseconds) model_ms=\(timings.modelLoadMilliseconds) tokenizer_ms=\(timings.tokenizerValidationMilliseconds) profile_ms=\(timings.profileMilliseconds) probe_ms=\(timings.probeMilliseconds) warmup_ms=\(warmupMilliseconds) total_preflight_ms=\(timings.totalMilliseconds) engine_ready_ms=\(engineReadyMilliseconds)"
+                    )
+                }
                 self.log.info("Completion engine ready")
             } catch {
                 guard !Task.isCancelled,
@@ -571,7 +585,12 @@ final class CompletionController {
     /// concurrent engine builds.
     func reloadModel() {
         let target = settings.selectedModelFilename ?? ModelContainer.defaultModelFilename
-        if target == activeModelFilename, loadState == .ready || loadState == .loading { return }
+        if target == activeModelFilename, loadState == .ready || loadState == .loading {
+            if let unused = PreparedMLXModelHandoff.take(for: target) {
+                Task { await MLXModelPreflight.shutdown(unused) }
+            }
+            return
+        }
         invalidateModelLoad()
         activeModelFilename = target
         reset()
@@ -642,7 +661,12 @@ final class CompletionController {
         overlayCalibrationTask = nil
         lastGenerationLatencyMs = nil
         loadState = .idle
+        let activeTarget = activeModelFilename
         activeModelFilename = nil
+        if let activeTarget,
+           let unused = PreparedMLXModelHandoff.take(for: activeTarget) {
+            await MLXModelPreflight.shutdown(unused)
+        }
         if let engine {
             await engine.shutdown()
         }
@@ -2281,6 +2305,9 @@ final class CompletionController {
     private struct LoadedEngine {
         let engine: ConstrainedGenerationEngine
         let promptBuilder: PromptBuilder
+        let didWarmUp: Bool
+        let preflightTimings: MLXPreflightTimings?
+        let warmupMilliseconds: Double?
     }
 
     /// MLX models carry a prompt budget tuned with their decoder preset. Imported and bundled
@@ -2298,10 +2325,16 @@ final class CompletionController {
     nonisolated private static func buildEngine(
         compatibilityStore: AppCompatibilityStore,
         modelFilename: String,
-        adjustments: ThresholdAdjustments
+        adjustments: ThresholdAdjustments,
+        preparedMLX handedOffMLX: PreparedMLXModel?
     ) async throws -> LoadedEngine {
         if let model = MLXModelCatalog.model(id: modelFilename) {
-            let prepared = try await MLXModelPreflight.prepare(model)
+            let prepared: PreparedMLXModel
+            if let handedOffMLX {
+                prepared = handedOffMLX
+            } else {
+                prepared = try await MLXModelPreflight.prepare(model)
+            }
             let preset = model.tuningPreset
             let configuration = DecodingConfiguration(
                 topK: preset.topK,
@@ -2325,7 +2358,35 @@ final class CompletionController {
                 tokenizer: prepared.runtime.tokenizer,
                 maxPromptTokens: Self.promptLimit(forModelFilename: modelFilename)
             )
-            return LoadedEngine(engine: engine, promptBuilder: promptBuilder)
+            let warmupContext = TextFieldContext(
+                beforeCursor: "The",
+                target: AppTarget(bundleIdentifier: "com.pattonium.KeyType", appName: "KeyType"),
+                detectedLanguage: "en"
+            )
+            let warmupRequest = CompletionRequest(
+                context: warmupContext,
+                prompt: promptBuilder.buildPrompt(context: warmupContext).prompt,
+                mode: .prose,
+                maxCompletionTokens: 1,
+                maxDisplayWidth: 8
+            )
+            let warmupStart = DispatchTime.now().uptimeNanoseconds
+            do {
+                try await engine.warmUp(for: warmupRequest)
+            } catch {
+                await engine.shutdown()
+                throw error
+            }
+            let warmupMilliseconds = Double(
+                DispatchTime.now().uptimeNanoseconds - warmupStart
+            ) / 1_000_000
+            return LoadedEngine(
+                engine: engine,
+                promptBuilder: promptBuilder,
+                didWarmUp: true,
+                preflightTimings: prepared.timings,
+                warmupMilliseconds: warmupMilliseconds
+            )
         }
         let modelURL = try ModelContainer.modelURL(filename: modelFilename)
         guard ModelContainer.modelExists(at: modelURL) else {
@@ -2373,7 +2434,13 @@ final class CompletionController {
             wordRecognizer: SystemWordRecognizer()
         )
         let promptBuilder = KeyTypeModuleGraph.makePromptBuilder(tokenizer: runtime.tokenizer)
-        return LoadedEngine(engine: engine, promptBuilder: promptBuilder)
+        return LoadedEngine(
+            engine: engine,
+            promptBuilder: promptBuilder,
+            didWarmUp: false,
+            preflightTimings: nil,
+            warmupMilliseconds: nil
+        )
     }
 
     enum CompletionLoadError: Error, CustomStringConvertible {

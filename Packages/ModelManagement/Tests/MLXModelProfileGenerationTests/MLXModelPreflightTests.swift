@@ -44,6 +44,9 @@ final class MLXModelPreflightTests: XCTestCase {
             directory: URL(fileURLWithPath: path, isDirectory: true)
         )
         XCTAssertEqual(prepared.family, MLXModelCatalog.qwenTokenizerFamily)
+        XCTAssertGreaterThanOrEqual(prepared.timings.bundleValidationMilliseconds, 0)
+        XCTAssertGreaterThan(prepared.timings.modelLoadMilliseconds, 0)
+        XCTAssertGreaterThan(prepared.timings.totalMilliseconds, 0)
         await MLXModelPreflight.shutdown(prepared)
     }
 

@@ -106,6 +106,24 @@ struct OnboardingAndKeybindTests {
         #expect(request?.selectWhenReady == true)
     }
 
+    @Test func preparedMLXHandoffTransfersOnlyTheMatchingModelOnce() {
+        var handoff = SingleModelHandoff<Int>()
+
+        #expect(handoff.store(7, for: "model-a") == nil)
+        #expect(handoff.take(for: "model-b") == nil)
+        #expect(handoff.take(for: "model-a") == 7)
+        #expect(handoff.take(for: "model-a") == nil)
+    }
+
+    @Test func preparedMLXHandoffReturnsTheDisplacedRuntimeForShutdown() {
+        var handoff = SingleModelHandoff<Int>()
+
+        #expect(handoff.store(7, for: "model-a") == nil)
+        #expect(handoff.store(9, for: "model-b") == 7)
+        #expect(handoff.take(for: "model-a") == nil)
+        #expect(handoff.take(for: "model-b") == 9)
+    }
+
     // MARK: - Onboarding model persistence
 
     @Test @MainActor func automaticReadyMLXSelectionPersistsAcrossSettingsReload() {
