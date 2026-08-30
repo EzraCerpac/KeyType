@@ -1,12 +1,5 @@
 # KeyType — Always-On Rules
 
-## STOP: resolve JJ state first
-
-Do no other work here until this JJ state is resolved in a separate task using a named `jw` workspace. Do not repair blindly.
-
-- `wip/native-mlx` diverges: local `94ae5ed6` and `origin` `304eeb1f`. Compare both sides, then merge or deliberately select one. Validate the choice before moving the bookmark.
-- Default change `07c324f0` includes a 364-line benchmark-document change. Preserve and organize that document change; do not lose it during cleanup.
-
 KeyType is an open-source, on-device, system-wide macOS tab-autocomplete utility — a clean-room
 alternative to the closed-source app *Cotypist*. The app is **built and shipping**; work is now
 maintenance and iteration (quality, latency, app coverage), not initial construction.
